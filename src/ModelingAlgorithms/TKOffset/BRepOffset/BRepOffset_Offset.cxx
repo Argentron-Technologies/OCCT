@@ -388,6 +388,27 @@ static void ComputeCurve3d(const TopoDS_Edge&               Edge,
   }
 }
 
+//=======================================================================
+// function : isApexBeyondIsoEnd
+// purpose  : At a degenerated (apex) iso of a face, the offset surface ends on an iso
+//           <theIsoEnd>, and its generatrix with direction <theGeneratrix>, oriented
+//           towards increasing parameter, meets the axis at <theApex>. Returns true if
+//           the apex lies beyond the end of the offset surface, so that the surface
+//           must be extended up to it, and false if it lies inside the surface, which
+//           must then be trimmed there. <theIsMaxEnd> tells whether the degenerated
+//           iso is at the maximal parameter.
+//           Which case occurs depends on whether the face meets the axis as a
+//           convex or a concave cone, not only on the sign of the offset.
+//=======================================================================
+static bool isApexBeyondIsoEnd(const gp_Pnt& theIsoEnd,
+                               const gp_Pnt& theApex,
+                               const gp_Vec& theGeneratrix,
+                               const bool    theIsMaxEnd)
+{
+  const double aDot = gp_Vec(theIsoEnd, theApex).Dot(theGeneratrix);
+  return theIsMaxEnd ? aDot > 0.0 : aDot < 0.0;
+}
+
 //=================================================================================================
 
 BRepOffset_Offset::BRepOffset_Offset() = default;
@@ -658,7 +679,7 @@ void BRepOffset_Offset::Init(
             gp_Pnt                    Pint1, Pint2;
             theExtrema.NearestPoints(Pint1, Pint2);
             double length = Pfirst.Distance(Pint1);
-            if (OffsetOutside)
+            if (isApexBeyondIsoEnd(Pfirst, Pint1, DirGeneratrix, false))
             {
               occ::handle<Geom_BoundedSurface> aSurf =
                 new Geom_RectangularTrimmedSurface(TheSurf, uf1, uf2, vf1, vf2);
@@ -699,7 +720,7 @@ void BRepOffset_Offset::Init(
             gp_Pnt                    Pint1, Pint2;
             theExtrema.NearestPoints(Pint1, Pint2);
             double length = Pfirst.Distance(Pint1);
-            if (OffsetOutside)
+            if (isApexBeyondIsoEnd(Pfirst, Pint1, DirGeneratrix, true))
             {
               occ::handle<Geom_BoundedSurface> aSurf =
                 new Geom_RectangularTrimmedSurface(TheSurf, uf1, uf2, vf1, vf2);
@@ -740,7 +761,7 @@ void BRepOffset_Offset::Init(
             gp_Pnt                    Pint1, Pint2;
             theExtrema.NearestPoints(Pint1, Pint2);
             double length = Pfirst.Distance(Pint1);
-            if (OffsetOutside)
+            if (isApexBeyondIsoEnd(Pfirst, Pint1, DirGeneratrix, false))
             {
               occ::handle<Geom_BoundedSurface> aSurf =
                 new Geom_RectangularTrimmedSurface(TheSurf, uf1, uf2, vf1, vf2);
@@ -783,7 +804,7 @@ void BRepOffset_Offset::Init(
             gp_Pnt                    Pint1, Pint2;
             theExtrema.NearestPoints(Pint1, Pint2);
             double length = Pfirst.Distance(Pint1);
-            if (OffsetOutside)
+            if (isApexBeyondIsoEnd(Pfirst, Pint1, DirGeneratrix, true))
             {
               occ::handle<Geom_BoundedSurface> aSurf =
                 new Geom_RectangularTrimmedSurface(TheSurf, uf1, uf2, vf1, vf2);

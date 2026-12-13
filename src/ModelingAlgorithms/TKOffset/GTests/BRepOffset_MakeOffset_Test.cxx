@@ -45,6 +45,7 @@
 #include <Geom_SurfaceOfRevolution.hxx>
 #include <gp_Sphere.hxx>
 #include <Geom_TrimmedCurve.hxx>
+#include <GeomAPI_Interpolate.hxx>
 #include <GeomAPI_PointsToBSpline.hxx>
 #include <gp_Ax2.hxx>
 #include <gp_Circ.hxx>
@@ -53,6 +54,7 @@
 #include <gp_Pln.hxx>
 #include <NCollection_Array1.hxx>
 #include <NCollection_Array2.hxx>
+#include <NCollection_HArray1.hxx>
 #include <TopoDS.hxx>
 #include <TopoDS_Shape.hxx>
 #include <TopoDS_Edge.hxx>
@@ -1312,6 +1314,73 @@ TEST(BRepOffset_MakeOffsetTest, ArcOffset_SplitSplineConeKeepsSeamAtFirstFace)
       EXPECT_EQ(aNbSpheres, 1);
       EXPECT_EQ(aNbFaces, 3);
     }
+  }
+}
+
+//==================================================================================================
+
+// A revolved spline that reaches the axis going slightly downwards, so that the surface
+// meets the axis as a shallow concave cone. The inward offset of such an apex ends short
+// of the axis, and must be extended up to it instead of trimmed.
+TEST(BRepOffset_MakeOffsetTest, InwardOffset_ConcaveApexOfRevolvedSpline)
+{
+  occ::handle<NCollection_HArray1<gp_Pnt>> aPoints = new NCollection_HArray1<gp_Pnt>(1, 5);
+  aPoints->SetValue(1, gp_Pnt(30.0, 0.0, 0.0));
+  aPoints->SetValue(2, gp_Pnt(29.0, 0.0, 14.0));
+  aPoints->SetValue(3, gp_Pnt(23.0, 0.0, 31.0));
+  aPoints->SetValue(4, gp_Pnt(12.0, 0.0, 42.0));
+  aPoints->SetValue(5, gp_Pnt(0.0, 0.0, 45.0));
+  GeomAPI_Interpolate anInterpolate(aPoints, false, Precision::Confusion());
+  anInterpolate.Perform();
+  ASSERT_TRUE(anInterpolate.IsDone());
+
+  BRepBuilderAPI_MakePolygon aPolygon(gp_Pnt(0.0, 0.0, 45.0),
+                                      gp_Pnt(0.0, 0.0, 0.0),
+                                      gp_Pnt(30.0, 0.0, 0.0));
+  BRepBuilderAPI_MakeWire    aWire(aPolygon.Wire());
+  aWire.Add(BRepBuilderAPI_MakeEdge(anInterpolate.Curve()).Edge());
+  ASSERT_TRUE(aWire.IsDone());
+  BRepBuilderAPI_MakeFace aProfile(aWire.Wire(), true);
+  ASSERT_TRUE(aProfile.IsDone());
+  BRepPrimAPI_MakeRevol aRevol(aProfile.Face(), gp::OZ());
+  const TopoDS_Shape    aShape = aRevol.Shape();
+  ASSERT_TRUE(BRepCheck_Analyzer(aShape).IsValid());
+
+  GProp_GProps aProps;
+  BRepGProp::VolumeProperties(aShape, aProps);
+  const double aVolume = aProps.Mass();
+
+  TopoDS_Shape aBottom;
+  for (TopExp_Explorer anExp(aShape, TopAbs_FACE); anExp.More(); anExp.Next())
+  {
+    if (BRepAdaptor_Surface(TopoDS::Face(anExp.Current())).GetType() == GeomAbs_Plane)
+    {
+      aBottom = anExp.Current();
+    }
+  }
+  ASSERT_FALSE(aBottom.IsNull());
+
+  // Closed offset, and thick solid with the bottom face removed.
+  for (const bool isThick : {false, true})
+  {
+    SCOPED_TRACE(isThick ? "thick solid" : "closed offset");
+    BRepOffset_MakeOffset anOffset;
+    anOffset.Initialize(aShape, -2.0, 1.0e-4, BRepOffset_Skin, false, false, GeomAbs_Intersection);
+    if (isThick)
+    {
+      anOffset.AddFace(TopoDS::Face(aBottom));
+      anOffset.MakeThickSolid();
+    }
+    else
+    {
+      anOffset.MakeOffsetShape();
+    }
+    ASSERT_TRUE(anOffset.IsDone());
+    ASSERT_TRUE(BRepCheck_Analyzer(anOffset.Shape()).IsValid());
+    GProp_GProps aResultProps;
+    BRepGProp::VolumeProperties(anOffset.Shape(), aResultProps);
+    EXPECT_GT(aResultProps.Mass(), 0.0);
+    EXPECT_LT(aResultProps.Mass(), aVolume);
   }
 }
 
