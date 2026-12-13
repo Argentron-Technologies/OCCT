@@ -101,6 +101,7 @@ static void writeNodesToDracoMesh(draco::Mesh&                                  
 
   draco::PointAttribute anAttr;
   anAttr.Init(draco::GeometryAttribute::POSITION, 3, draco::DT_FLOAT32, false, sizeof(float) * 3);
+  theMesh.set_num_points(uint32_t(theNodes.Size()));
   const int              anId = theMesh.AddAttribute(anAttr, true, uint32_t(theNodes.Size()));
   draco::PointAttribute* aPtr = theMesh.attribute(anId);
   draco::PointIndex      anIndex(0);
