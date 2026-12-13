@@ -1,6 +1,3 @@
-puts "TODO OCC25913 ALL: OCC8842: Faulty"
-puts "TODO OCC25913 ALL: An exception was caught"
-
 puts "============"
 puts "00008842: E r r o r s in Offset Shape algorithm working with bspline and surface of revolution"
 puts "============"
@@ -31,11 +28,11 @@ puts "   cone_CATIA - 5"
 if [catch { myoffset result con1 -5 0 } catch_result] {
   puts "${BugNumber}: Faulty (1)"
 } else {
-
-checkprops result -s 3542.24 
+# Outward offset of the cone, extended to a sharp apex at z = 80 + 5 / sin(atan(0.4)),
+# with a torus on the base edge: cone 35347.0, base 11309.7, torus 3893.5.
+checkprops result -s 50550.4
 checkshape result
-
-checknbshapes result -vertex 60 -edge 90 -wire 42 -face 40 -shell 5 -solid 5 -compsolid 0 -compound 1 -shape 243
+checknbshapes result -vertex 5 -edge 10 -wire 5 -face 5 -shell 1 -solid 0 -compsolid 0 -compound 0 -shape 26
 }
 
 checkview -display result -2d -path ${imagedir}/${test_image}.png

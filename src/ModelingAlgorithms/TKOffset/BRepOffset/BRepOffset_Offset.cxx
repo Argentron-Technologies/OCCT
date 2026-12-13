@@ -38,6 +38,7 @@
 #include <Geom_ConicalSurface.hxx>
 #include <Geom_Curve.hxx>
 #include <Geom_Line.hxx>
+#include <Geom_OffsetCurve.hxx>
 #include <Geom_OffsetSurface.hxx>
 #include <Geom_RectangularTrimmedSurface.hxx>
 #include <Geom_SphericalSurface.hxx>
@@ -405,6 +406,192 @@ static bool isApexBeyondIsoEnd(const gp_Pnt& theIsoEnd,
   return theIsMaxEnd ? aDot > 0.0 : aDot < 0.0;
 }
 
+//=======================================================================
+// function : findAxisCrossing
+// purpose  : Finds the parameter <theParam> at which the iso <theIso> of an
+//           offset surface crosses the axis <theAxis> of its apex, the first
+//           from <theFrom> towards <theTo>. The iso is planar, in a plane of the
+//           axis; the side of the axis is measured in that plane, positive on
+//           the side of the point at <theRef>. Returns false if the iso does
+//           not cross the axis between <theFrom> and <theTo>.
+//=======================================================================
+static bool findAxisCrossing(const occ::handle<Geom_Curve>& theIso,
+                             const occ::handle<Geom_Line>&  theAxis,
+                             const double                   theFrom,
+                             const double                   theTo,
+                             const double                   theRef,
+                             double&                        theParam)
+{
+  const gp_Pnt anAxisPnt = theAxis->Lin().Location();
+  const gp_Vec anAxisDir(theAxis->Lin().Direction());
+  gp_Vec       aSide(anAxisPnt, theIso->Value(theRef));
+  aSide -= anAxisDir * aSide.Dot(anAxisDir);
+  if (aSide.Magnitude() <= Precision::Confusion())
+  {
+    return false;
+  }
+  aSide.Normalize();
+  const auto aSignedDistance = [&](const double theT) {
+    return gp_Vec(anAxisPnt, theIso->Value(theT)).Dot(aSide);
+  };
+  const bool isFromPositive = aSignedDistance(theFrom) >= 0.0;
+  const int  aNbSteps       = 100;
+  double     aPrev          = theFrom;
+  for (int i = 1; i <= aNbSteps; ++i)
+  {
+    double aNext = theFrom + (theTo - theFrom) * i / aNbSteps;
+    if ((aSignedDistance(aNext) >= 0.0) != isFromPositive)
+    {
+      // Bracketed: bisect.
+      for (int j = 0; j < 100 && std::abs(aNext - aPrev) > Precision::PConfusion() * 1.e-3; ++j)
+      {
+        const double aMid = 0.5 * (aPrev + aNext);
+        if ((aSignedDistance(aMid) >= 0.0) == isFromPositive)
+        {
+          aPrev = aMid;
+        }
+        else
+        {
+          aNext = aMid;
+        }
+      }
+      theParam = 0.5 * (aPrev + aNext);
+      return true;
+    }
+    aPrev = aNext;
+  }
+  return false;
+}
+
+//=======================================================================
+// function : isoParameterOnAxis
+// purpose  : Returns the parameter at which the iso <theIso> crosses the axis
+//           <theAxis> (see findAxisCrossing). If it does not, returns the
+//           projection of <theApprox>, the apex estimated on the tangent at the
+//           end of the iso. The tangent alone misses the axis on a curved
+//           generatrix, which leaves a ring at the apex.
+//=======================================================================
+static double isoParameterOnAxis(const occ::handle<Geom_Curve>& theIso,
+                                 const occ::handle<Geom_Line>&  theAxis,
+                                 const gp_Pnt&                  theApprox,
+                                 const double                   theEnd,
+                                 const double                   theOther)
+{
+  // The end of the iso may have gone past the axis: find the crossing nearest to it.
+  double aParam = 0.0;
+  if (findAxisCrossing(theIso, theAxis, theEnd, theOther, theOther, aParam))
+  {
+    return aParam;
+  }
+  GeomAPI_ProjectPointOnCurve aProjector(theApprox, theIso);
+  return aProjector.LowerDistanceParameter();
+}
+
+//=======================================================================
+// function : extendRevolutionToAxis
+// purpose  : The offset <theOffsetSurf> of a surface of revolution, limited in
+//           v by [theVFirst, theVLast], does not reach the axis <theAxis> at its
+//           end of v, maximal or not (<theIsMax>). The offset of a surface of
+//           revolution is the revolution of the offset of its meridian: extends
+//           the meridian, offsets it in its plane, and limits its revolution
+//           where it meets the axis, at <theApex>. An extension of the offset
+//           surface itself is not symmetric about the axis, and the offset of
+//           the surface of revolution cannot be evaluated past the axis, where
+//           its normal turns over.
+//           Returns false if the surface is not such an offset, or if its
+//           meridian cannot be extended exactly (it is a bounded curve).
+//=======================================================================
+static bool extendRevolutionToAxis(const occ::handle<Geom_Surface>& theOffsetSurf,
+                                   const occ::handle<Geom_Line>&    theAxis,
+                                   const double                     theUFirst,
+                                   const double                     theULast,
+                                   const double                     theVFirst,
+                                   const double                     theVLast,
+                                   const bool                       theIsMax,
+                                   occ::handle<Geom_Surface>&       theResult,
+                                   gp_Pnt&                          theApex)
+{
+  const occ::handle<Geom_OffsetSurface> anOffsetSurf =
+    occ::down_cast<Geom_OffsetSurface>(theOffsetSurf);
+  if (anOffsetSurf.IsNull())
+  {
+    return false;
+  }
+  occ::handle<Geom_Surface> aBasis = anOffsetSurf->BasisSurface();
+  if (const occ::handle<Geom_RectangularTrimmedSurface> aTrimmed =
+        occ::down_cast<Geom_RectangularTrimmedSurface>(aBasis))
+  {
+    aBasis = aTrimmed->BasisSurface();
+  }
+  const occ::handle<Geom_SurfaceOfRevolution> aRevolution =
+    occ::down_cast<Geom_SurfaceOfRevolution>(aBasis);
+  if (aRevolution.IsNull())
+  {
+    return false;
+  }
+  occ::handle<Geom_Curve> aMeridian = aRevolution->BasisCurve();
+  if (const occ::handle<Geom_TrimmedCurve> aTrimmed = occ::down_cast<Geom_TrimmedCurve>(aMeridian))
+  {
+    aMeridian = aTrimmed->BasisCurve();
+  }
+  // The meridian must be defined past the face: a periodic curve (a circle) or an
+  // unbounded one (a line). A bounded meridian is left to the general extension.
+  double anExtension = theVLast - theVFirst;
+  if (aMeridian->IsPeriodic())
+  {
+    anExtension = std::min(anExtension, 0.5 * aMeridian->Period());
+  }
+  else if (!Precision::IsInfinite(theIsMax ? aMeridian->LastParameter()
+                                           : -aMeridian->FirstParameter()))
+  {
+    return false;
+  }
+  const double aFirst = theIsMax ? theVFirst : theVFirst - anExtension;
+  const double aLast  = theIsMax ? theVLast + anExtension : theVLast;
+
+  // Normal to the plane of the meridian.
+  const gp_Ax1 anAxis = aRevolution->Axis();
+  gp_Vec aNormal      = gp_Vec(anAxis.Direction())
+                        ^ gp_Vec(anAxis.Location(), aMeridian->Value(0.5 * (theVFirst + theVLast)));
+  if (aNormal.Magnitude() <= Precision::Confusion())
+  {
+    return false;
+  }
+  const occ::handle<Geom_TrimmedCurve> anExtended = new Geom_TrimmedCurve(aMeridian, aFirst, aLast);
+
+  // The side of the offset of the meridian that gives the offset surface.
+  const double aU   = theUFirst + 0.37 * (theULast - theUFirst);
+  const double aV   = 0.5 * (theVFirst + theVLast);
+  const gp_Pnt aRef = theOffsetSurf->Value(aU, aV);
+  for (const double aSign : {1.0, -1.0})
+  {
+    const occ::handle<Geom_OffsetCurve> anOffsetMeridian =
+      new Geom_OffsetCurve(anExtended, aSign * anOffsetSurf->Offset(), gp_Dir(aNormal));
+    const occ::handle<Geom_SurfaceOfRevolution> aNewSurf =
+      new Geom_SurfaceOfRevolution(anOffsetMeridian, anAxis);
+    if (aNewSurf->Value(aU, aV).Distance(aRef) > Precision::Confusion())
+    {
+      continue;
+    }
+    const occ::handle<Geom_Curve> anIso  = aNewSurf->UIso(theUFirst);
+    const double                  anEnd  = theIsMax ? theVLast : theVFirst;
+    const double                  aFar   = theIsMax ? aLast : aFirst;
+    double                        aParam = 0.0;
+    if (!findAxisCrossing(anIso, theAxis, anEnd, aFar, aV, aParam))
+    {
+      return false;
+    }
+    theResult = new Geom_RectangularTrimmedSurface(aNewSurf,
+                                                   theUFirst,
+                                                   theULast,
+                                                   theIsMax ? theVFirst : aParam,
+                                                   theIsMax ? aParam : theVLast);
+    theApex   = aNewSurf->Value(theUFirst, aParam);
+    return true;
+  }
+  return false;
+}
+
 //=================================================================================================
 
 BRepOffset_Offset::BRepOffset_Offset() = default;
@@ -687,9 +874,8 @@ void BRepOffset_Offset::Init(
             }
             else
             {
-              occ::handle<Geom_Curve>     viso = TheSurf->VIso(vf1);
-              GeomAPI_ProjectPointOnCurve Projector(Pint1, viso);
-              double                      NewFirstU = Projector.LowerDistanceParameter();
+              occ::handle<Geom_Curve> viso = TheSurf->VIso(vf1);
+              const double NewFirstU       = isoParameterOnAxis(viso, LineApex, Pint1, uf1, uf2);
               TheSurf = new Geom_RectangularTrimmedSurface(TheSurf, NewFirstU, uf2, vf1, vf2);
               MinApex = TheSurf->Value(NewFirstU, vf1);
             }
@@ -728,9 +914,8 @@ void BRepOffset_Offset::Init(
             }
             else
             {
-              occ::handle<Geom_Curve>     viso = TheSurf->VIso(vf1);
-              GeomAPI_ProjectPointOnCurve Projector(Pint1, viso);
-              double                      NewLastU = Projector.LowerDistanceParameter();
+              occ::handle<Geom_Curve> viso = TheSurf->VIso(vf1);
+              const double NewLastU        = isoParameterOnAxis(viso, LineApex, Pint1, uf2, uf1);
               TheSurf = new Geom_RectangularTrimmedSurface(TheSurf, uf1, NewLastU, vf1, vf2);
               MaxApex = TheSurf->Value(NewLastU, vf1);
             }
@@ -759,19 +944,29 @@ void BRepOffset_Offset::Init(
             double length = Pfirst.Distance(Pint1);
             if (isApexBeyondIsoEnd(Pfirst, Pint1, DirGeneratrix, false))
             {
-              occ::handle<Geom_BoundedSurface> aSurf =
-                new Geom_RectangularTrimmedSurface(TheSurf, uf1, uf2, vf1, vf2);
-              GeomLib::ExtendSurfByLength(aSurf, length, 1, false, false);
-              TheSurf = aSurf;
-              double u1, u2, v1, v2;
-              TheSurf->Bounds(u1, u2, v1, v2);
-              MinApex = TheSurf->Value(uf1, v1);
+              if (!extendRevolutionToAxis(TheSurf,
+                                          LineApex,
+                                          uf1,
+                                          uf2,
+                                          vf1,
+                                          vf2,
+                                          false,
+                                          TheSurf,
+                                          MinApex))
+              {
+                occ::handle<Geom_BoundedSurface> aSurf =
+                  new Geom_RectangularTrimmedSurface(TheSurf, uf1, uf2, vf1, vf2);
+                GeomLib::ExtendSurfByLength(aSurf, length, 1, false, false);
+                TheSurf = aSurf;
+                double u1, u2, v1, v2;
+                TheSurf->Bounds(u1, u2, v1, v2);
+                MinApex = TheSurf->Value(uf1, v1);
+              }
             }
             else
             {
-              occ::handle<Geom_Curve>     uiso = TheSurf->UIso(uf1);
-              GeomAPI_ProjectPointOnCurve Projector(Pint1, uiso);
-              double                      NewFirstV = Projector.LowerDistanceParameter();
+              occ::handle<Geom_Curve> uiso = TheSurf->UIso(uf1);
+              const double NewFirstV       = isoParameterOnAxis(uiso, LineApex, Pint1, vf1, vf2);
               TheSurf = new Geom_RectangularTrimmedSurface(TheSurf, uf1, uf2, NewFirstV, vf2);
               MinApex = TheSurf->Value(uf1, NewFirstV);
               // TheSurf = new Geom_RectangularTrimmedSurface(TheSurf, uf1, uf2, vf1+length, vf2);
@@ -802,19 +997,29 @@ void BRepOffset_Offset::Init(
             double length = Pfirst.Distance(Pint1);
             if (isApexBeyondIsoEnd(Pfirst, Pint1, DirGeneratrix, true))
             {
-              occ::handle<Geom_BoundedSurface> aSurf =
-                new Geom_RectangularTrimmedSurface(TheSurf, uf1, uf2, vf1, vf2);
-              GeomLib::ExtendSurfByLength(aSurf, length, 1, false, true);
-              TheSurf = aSurf;
-              double u1, u2, v1, v2;
-              TheSurf->Bounds(u1, u2, v1, v2);
-              MaxApex = TheSurf->Value(uf1, v2);
+              if (!extendRevolutionToAxis(TheSurf,
+                                          LineApex,
+                                          uf1,
+                                          uf2,
+                                          vf1,
+                                          vf2,
+                                          true,
+                                          TheSurf,
+                                          MaxApex))
+              {
+                occ::handle<Geom_BoundedSurface> aSurf =
+                  new Geom_RectangularTrimmedSurface(TheSurf, uf1, uf2, vf1, vf2);
+                GeomLib::ExtendSurfByLength(aSurf, length, 1, false, true);
+                TheSurf = aSurf;
+                double u1, u2, v1, v2;
+                TheSurf->Bounds(u1, u2, v1, v2);
+                MaxApex = TheSurf->Value(uf1, v2);
+              }
             }
             else
             {
-              occ::handle<Geom_Curve>     uiso = TheSurf->UIso(uf1);
-              GeomAPI_ProjectPointOnCurve Projector(Pint1, uiso);
-              double                      NewLastV = Projector.LowerDistanceParameter();
+              occ::handle<Geom_Curve> uiso = TheSurf->UIso(uf1);
+              const double NewLastV        = isoParameterOnAxis(uiso, LineApex, Pint1, vf2, vf1);
               TheSurf = new Geom_RectangularTrimmedSurface(TheSurf, uf1, uf2, vf1, NewLastV);
               MaxApex = TheSurf->Value(uf1, NewLastV);
               // TheSurf = new Geom_RectangularTrimmedSurface(TheSurf, uf1, uf2, vf1, vf2-length);
@@ -1083,6 +1288,8 @@ void BRepOffset_Offset::Init(
             {
               UpdateEdge(OE, C2d_1, C2d, myFace, BRep_Tool::Tolerance(E));
             }
+            // The new pair of pcurves replaces the one bounded above.
+            myBuilder.Range(OE, myFace, 0., P2d1.Distance(P2d2));
           }
           /*
           if (!BRep_Tool::Degenerated(E))
