@@ -40,19 +40,19 @@ class BRepExtrema_OverlapTool : public BVH_PairTraverse<double, 3>
 {
 public:
   //! Creates new uninitialized overlap tool.
-  BRepExtrema_OverlapTool();
+  Standard_EXPORT BRepExtrema_OverlapTool();
 
   //! Creates new overlap tool for the given element sets.
-  BRepExtrema_OverlapTool(const occ::handle<BRepExtrema_TriangleSet>& theSet1,
+  Standard_EXPORT BRepExtrema_OverlapTool(const occ::handle<BRepExtrema_TriangleSet>& theSet1,
                           const occ::handle<BRepExtrema_TriangleSet>& theSet2);
 
 public:
   //! Loads the given element sets into the overlap tool.
-  void LoadTriangleSets(const occ::handle<BRepExtrema_TriangleSet>& theSet1,
+  Standard_EXPORT void LoadTriangleSets(const occ::handle<BRepExtrema_TriangleSet>& theSet1,
                         const occ::handle<BRepExtrema_TriangleSet>& theSet2);
 
   //! Performs searching of overlapped mesh elements.
-  void Perform(const double theTolerance = 0.0);
+  Standard_EXPORT void Perform(const double theTolerance = 0.0);
 
   //! Is overlap test completed?
   bool IsDone() const { return myIsDone; }
