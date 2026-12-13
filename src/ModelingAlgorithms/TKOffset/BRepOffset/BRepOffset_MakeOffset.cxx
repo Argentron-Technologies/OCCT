@@ -4371,6 +4371,9 @@ bool BRepOffset_MakeOffset::CheckInputData(const Message_ProgressRange& theRange
     }
 
     // Get degenerated points, to avoid check them.
+    // The surface is evaluated without the location L, while the vertices
+    // are located: bring the vertices into the frame of the surface.
+    const gp_Trsf                    aToSurf = L.Transformation().Inverted();
     NCollection_DynamicArray<gp_Pnt> aBad3dPnts;
     TopExp_Explorer                  anExpFE(aF, TopAbs_EDGE);
     for (; anExpFE.More(); anExpFE.Next())
@@ -4378,7 +4381,7 @@ bool BRepOffset_MakeOffset::CheckInputData(const Message_ProgressRange& theRange
       const TopoDS_Edge& aE = TopoDS::Edge(anExpFE.Current());
       if (BRep_Tool::Degenerated(aE))
       {
-        aBad3dPnts.Append(BRep_Tool::Pnt((TopExp::FirstVertex(aE))));
+        aBad3dPnts.Append(BRep_Tool::Pnt(TopExp::FirstVertex(aE)).Transformed(aToSurf));
       }
     }
 

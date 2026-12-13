@@ -25,6 +25,8 @@
 #include <BRepPrimAPI_MakeRevol.hxx>
 #include <gp_Ax1.hxx>
 #include <gp_Trsf.hxx>
+#include <gp_Vec.hxx>
+#include <TopLoc_Location.hxx>
 #include <gp.hxx>
 #include <BRepBuilderAPI_MakeWire.hxx>
 #include <BRepBuilderAPI_MakePolygon.hxx>
@@ -1233,6 +1235,49 @@ TEST(BRepOffset_MakeOffsetTest, ThickSolidWithDegeneratePoleEdges)
   anOffset.MakeThickSolid();
   ASSERT_TRUE(anOffset.IsDone());
   EXPECT_TRUE(BRepCheck_Analyzer(anOffset.Shape()).IsValid());
+}
+
+//==================================================================================================
+
+// The pole of a sphere moved by a location must be recognized as the vertex of its
+// degenerated edge: the shape is shelled as it is without the location.
+TEST(BRepOffset_MakeOffsetTest, ThickSolidWithDegeneratePoleEdges_Located)
+{
+  const auto aShell = [](const TopoDS_Shape& theShape, double& theVolume) {
+    BRepOffset_MakeOffset anOffset;
+    anOffset.Initialize(theShape, -1.0, 1.0e-7, BRepOffset_Skin, false, false, GeomAbs_Arc);
+    for (TopExp_Explorer anExp(theShape, TopAbs_FACE); anExp.More(); anExp.Next())
+    {
+      const TopoDS_Face aFace = TopoDS::Face(anExp.Current());
+      if (BRepAdaptor_Surface(aFace).GetType() == GeomAbs_Plane)
+      {
+        anOffset.AddFace(aFace);
+      }
+    }
+    anOffset.MakeThickSolid();
+    if (!anOffset.IsDone())
+    {
+      return anOffset.Error();
+    }
+    EXPECT_TRUE(BRepCheck_Analyzer(anOffset.Shape()).IsValid());
+    GProp_GProps aProps;
+    BRepGProp::VolumeProperties(anOffset.Shape(), aProps);
+    theVolume = aProps.Mass();
+    return BRepOffset_NoError;
+  };
+
+  BRepPrimAPI_MakeSphere aSphere(5.0, -M_PI / 2.0, 40.0 * M_PI / 180.0, 2.0 * M_PI);
+  const TopoDS_Shape     aShape = aSphere.Shape();
+
+  gp_Trsf aMove;
+  aMove.SetTranslation(gp_Vec(3.0, -7.0, 50.0));
+  const TopoDS_Shape aMoved = aShape.Moved(TopLoc_Location(aMove));
+
+  double aVolume = 0.0, aMovedVolume = 0.0;
+  ASSERT_EQ(aShell(aShape, aVolume), BRepOffset_NoError);
+  ASSERT_EQ(aShell(aMoved, aMovedVolume), BRepOffset_NoError);
+  EXPECT_GT(aVolume, 0.0);
+  EXPECT_NEAR(aMovedVolume, aVolume, 1.0e-6 * aVolume);
 }
 
 //==================================================================================================
