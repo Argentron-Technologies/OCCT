@@ -23,6 +23,7 @@
 #include <BRepBuilderAPI_MakeFace.hxx>
 #include <BRepBuilderAPI_Sewing.hxx>
 #include <BRepPrimAPI_MakeRevol.hxx>
+#include <GC_MakeArcOfCircle.hxx>
 #include <gp_Ax1.hxx>
 #include <gp_Trsf.hxx>
 #include <gp.hxx>
@@ -1381,6 +1382,116 @@ TEST(BRepOffset_MakeOffsetTest, InwardOffset_ConcaveApexOfRevolvedSpline)
     BRepGProp::VolumeProperties(anOffset.Shape(), aResultProps);
     EXPECT_GT(aResultProps.Mass(), 0.0);
     EXPECT_LT(aResultProps.Mass(), aVolume);
+  }
+}
+
+namespace
+{
+// Solid of revolution about OZ of the profile: the axis from (0, 0, 0) up to the end of
+// the arc, the base radius theRadius, a wall up to theWallHeight, then a circular arc
+// through theArcMid back to the axis at theArcEnd. Returns the thick solid of it with
+// the base removed, offset by theOffset with the join theJoin.
+void makeRevolvedCapShell(const double           theRadius,
+                          const double           theWallHeight,
+                          const gp_Pnt&          theArcMid,
+                          const gp_Pnt&          theArcEnd,
+                          const double           theOffset,
+                          const GeomAbs_JoinType theJoin,
+                          TopoDS_Shape&          theResult)
+{
+  const gp_Pnt               aWallTop(theRadius, 0.0, theWallHeight);
+  BRepBuilderAPI_MakePolygon aPolygon(theArcEnd,
+                                      gp::Origin(),
+                                      gp_Pnt(theRadius, 0.0, 0.0),
+                                      aWallTop);
+  GC_MakeArcOfCircle         anArc(aWallTop, theArcMid, theArcEnd);
+  ASSERT_TRUE(anArc.IsDone());
+  BRepBuilderAPI_MakeWire aWire(aPolygon.Wire());
+  aWire.Add(BRepBuilderAPI_MakeEdge(anArc.Value()).Edge());
+  ASSERT_TRUE(aWire.IsDone());
+  BRepBuilderAPI_MakeFace aProfile(aWire.Wire(), true);
+  ASSERT_TRUE(aProfile.IsDone());
+  const TopoDS_Shape aShape = BRepPrimAPI_MakeRevol(aProfile.Face(), gp::OZ()).Shape();
+  ASSERT_TRUE(BRepCheck_Analyzer(aShape).IsValid());
+
+  TopoDS_Face aBase;
+  for (TopExp_Explorer anExp(aShape, TopAbs_FACE); anExp.More(); anExp.Next())
+  {
+    const BRepAdaptor_Surface aSurf(TopoDS::Face(anExp.Current()));
+    if (aSurf.GetType() == GeomAbs_Plane
+        && std::abs(aSurf.Plane().Location().Z()) < Precision::Confusion())
+    {
+      aBase = TopoDS::Face(anExp.Current());
+    }
+  }
+  ASSERT_FALSE(aBase.IsNull());
+
+  BRepOffset_MakeOffset anOffset;
+  anOffset.Initialize(aShape, theOffset, 1.0e-4, BRepOffset_Skin, false, false, theJoin);
+  anOffset.AddFace(aBase);
+  anOffset.MakeThickSolid();
+  ASSERT_TRUE(anOffset.IsDone());
+  theResult = anOffset.Shape();
+  ASSERT_TRUE(BRepCheck_Analyzer(theResult).IsValid());
+}
+} // namespace
+
+// An ogive: a wall closed by an arc tangent to it, whose centre is past the axis, so that
+// it meets the axis at a pointed convex apex. The inward offset of the arc crosses the
+// axis before the end of the face, and must be trimmed exactly where it crosses it.
+TEST(BRepOffset_MakeOffsetTest, ThickSolid_OgiveApex)
+{
+  const double aRadius = 15.0, aWallHeight = 10.0;
+  const double anArcRadius = (aRadius * aRadius + 2.25 * aRadius * aRadius) / (2.0 * aRadius);
+  const double aCentreX    = aRadius - anArcRadius;
+  const double aMidAngle   = 0.5 * std::atan2(1.5 * aRadius, -aCentreX);
+  const gp_Pnt aMid(aCentreX + anArcRadius * std::cos(aMidAngle),
+                    0.0,
+                    aWallHeight + anArcRadius * std::sin(aMidAngle));
+  const gp_Pnt anApex(0.0, 0.0, aWallHeight + 1.5 * aRadius);
+  // Exact volume of the wall: the solid less the cavity under the concentric inner arc.
+  const double anExpected = 3746.10;
+  for (const GeomAbs_JoinType aJoin : {GeomAbs_Arc, GeomAbs_Intersection})
+  {
+    SCOPED_TRACE(::testing::Message() << "join " << aJoin);
+    TopoDS_Shape aResult;
+    ASSERT_NO_FATAL_FAILURE(
+      makeRevolvedCapShell(aRadius, aWallHeight, aMid, anApex, -1.5, aJoin, aResult));
+    GProp_GProps aProps;
+    BRepGProp::VolumeProperties(aResult, aProps);
+    EXPECT_NEAR(aProps.Mass(), anExpected, 1.0e-4 * anExpected);
+  }
+}
+
+// A pit: an arc that reaches the axis going down, so that the surface meets it as a
+// concave cone. The inward offset of the arc ends short of the axis, and must be extended
+// up to it; the extension must stay symmetric about the axis, for the Arc join not to
+// find a ring there.
+TEST(BRepOffset_MakeOffsetTest, ThickSolid_PitApex)
+{
+  const double aRadius = 15.0, aWallHeight = 10.0;
+  const gp_Pnt aMid(0.45 * aRadius, 0.0, aWallHeight + 0.8 * aRadius);
+  const gp_Pnt anApex(0.0, 0.0, aWallHeight + 0.72 * aRadius);
+  // Exact volume with sharp joins; the Arc join rounds the concave edge at the top of
+  // the wall, and leaves a little less.
+  const double anExpected = 3275.24;
+  for (const GeomAbs_JoinType aJoin : {GeomAbs_Arc, GeomAbs_Intersection})
+  {
+    SCOPED_TRACE(::testing::Message() << "join " << aJoin);
+    TopoDS_Shape aResult;
+    ASSERT_NO_FATAL_FAILURE(
+      makeRevolvedCapShell(aRadius, aWallHeight, aMid, anApex, -1.5, aJoin, aResult));
+    GProp_GProps aProps;
+    BRepGProp::VolumeProperties(aResult, aProps);
+    if (aJoin == GeomAbs_Intersection)
+    {
+      EXPECT_NEAR(aProps.Mass(), anExpected, 1.0e-4 * anExpected);
+    }
+    else
+    {
+      EXPECT_LE(aProps.Mass(), anExpected);
+      EXPECT_GT(aProps.Mass(), 0.99 * anExpected);
+    }
   }
 }
 
