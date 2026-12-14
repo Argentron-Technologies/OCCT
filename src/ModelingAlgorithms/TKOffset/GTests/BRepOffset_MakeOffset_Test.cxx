@@ -1606,3 +1606,97 @@ TEST(BRepOffset_MakeOffsetTest, FaceOffsetsAcrossTangentEdgesOfCurvedFaces)
   BRepGProp::VolumeProperties(anOffsetMaker.Shape(), aProps);
   EXPECT_NEAR(std::abs(aProps.Mass()), anExpected, 1.e-5 * anExpected);
 }
+
+//=================================================================================================
+// A box 60 x 40 x 30 with some edges rounded at radius 6, hollowed inwards by 2 with its side
+// x = 30 removed, where the rounds meet the side tangentially. The offsets of the rounds never
+// reach the side: the opening is closed between them and the side by steps along its normal.
+// The volume is the solid less its offset and less the prism through the opening.
+
+TEST(BRepOffset_MakeOffsetTest, ThickSolid_OpeningTangentToRounds)
+{
+  // The area a round of radius r takes off a corner, and its centroid's distance from the edge.
+  const auto aRoundArea     = [](const double theR) { return (1.0 - M_PI / 4.0) * theR * theR; };
+  const auto aRoundCentroid = [](const double theR) {
+    return theR * (5.0 / 6.0 - M_PI / 4.0) / (1.0 - M_PI / 4.0);
+  };
+
+  // The box of solid, its offset by 2, and the prism through the opening, from the offset
+  // of the side at x = 28 to the side.
+  struct Case
+  {
+    const char* Name;
+    bool        IsVertical; // the vertical edges rounded
+    bool        IsTop;      // the top edges rounded
+    bool        IsTopOfSideOnly;
+    double      Expected;
+  };
+
+  // Vertical rounds: each takes (1 - pi/4) r^2 along the height; the side's offset is
+  // 28 x 26 between the rounds' offsets.
+  const double aVertical = (60.0 * 40.0 - 4.0 * aRoundArea(6.0)) * 30.0
+                           - (56.0 * 36.0 - 4.0 * aRoundArea(4.0)) * 26.0 - 2.0 * 28.0 * 26.0;
+  // One round, on the top edge of the side: the side's offset is 36 x 22 below it.
+  const double aTopOfSide = 60.0 * 40.0 * 30.0 - aRoundArea(6.0) * 40.0
+                            - (56.0 * 36.0 * 26.0 - aRoundArea(4.0) * 36.0) - 2.0 * 36.0 * 22.0;
+  // All four top edges rounded, meeting at mitres: each round takes its area along the line
+  // of its centroid, shortened at each mitre (Pappus).
+  const auto aMitred = [&](const double theA, const double theB, const double theC, double theR) {
+    return theA * theB * theC
+           - aRoundArea(theR) * (2.0 * (theA + theB) - 8.0 * aRoundCentroid(theR));
+  };
+  const double aTop =
+    aMitred(60.0, 40.0, 30.0, 6.0) - aMitred(56.0, 36.0, 26.0, 4.0) - 2.0 * 36.0 * 22.0;
+  const Case aCases[] = {{"vertical rounds", true, false, false, aVertical},
+                         {"round on the top of the side", false, true, true, aTopOfSide},
+                         {"rounds on the top, mitred", false, true, false, aTop}};
+
+  for (const Case& aCase : aCases)
+  {
+    BRepPrimAPI_MakeBox      aBox(gp_Pnt(-30.0, -20.0, 0.0), 60.0, 40.0, 30.0);
+    BRepFilletAPI_MakeFillet aFillet(aBox.Shape());
+    for (TopExp_Explorer anExp(aBox.Shape(), TopAbs_EDGE); anExp.More(); anExp.Next())
+    {
+      const BRepAdaptor_Curve aCurve(TopoDS::Edge(anExp.Current()));
+      const gp_Pnt            aP1        = aCurve.Value(aCurve.FirstParameter());
+      const gp_Pnt            aP2        = aCurve.Value(aCurve.LastParameter());
+      const bool              isVertical = aCurve.Line().Direction().IsParallel(gp::DZ(), 1.e-9);
+      const bool isTop  = !isVertical && aP1.Z() > 30.0 - 1.e-7 && aP2.Z() > 30.0 - 1.e-7;
+      const bool isSide = aP1.X() > 30.0 - 1.e-7 && aP2.X() > 30.0 - 1.e-7;
+      if ((aCase.IsVertical && isVertical)
+          || (aCase.IsTop && isTop && (!aCase.IsTopOfSideOnly || isSide)))
+      {
+        aFillet.Add(6.0, TopoDS::Edge(anExp.Current()));
+      }
+    }
+    aFillet.Build();
+    ASSERT_TRUE(aFillet.IsDone());
+    const TopoDS_Shape aShape = aFillet.Shape();
+
+    NCollection_List<TopoDS_Shape> aRemoved;
+    for (TopExp_Explorer anExp(aShape, TopAbs_FACE); anExp.More(); anExp.Next())
+    {
+      GProp_GProps aProps;
+      BRepGProp::SurfaceProperties(anExp.Current(), aProps);
+      if (std::abs(aProps.CentreOfMass().X() - 30.0) < 1.e-7)
+      {
+        aRemoved.Append(anExp.Current());
+      }
+    }
+    ASSERT_EQ(aRemoved.Extent(), 1);
+
+    for (const GeomAbs_JoinType aJoin : {GeomAbs_Arc, GeomAbs_Intersection})
+    {
+      SCOPED_TRACE(::testing::Message() << aCase.Name << ", join " << aJoin);
+      BRepOffsetAPI_MakeThickSolid aThick;
+      aThick
+        .MakeThickSolidByJoin(aShape, aRemoved, -2.0, 1.e-4, BRepOffset_Skin, true, false, aJoin);
+      aThick.Build();
+      ASSERT_TRUE(aThick.IsDone());
+      EXPECT_TRUE(BRepCheck_Analyzer(aThick.Shape()).IsValid());
+      GProp_GProps aProps;
+      BRepGProp::VolumeProperties(aThick.Shape(), aProps);
+      EXPECT_NEAR(aProps.Mass(), aCase.Expected, 1.e-5 * aCase.Expected);
+    }
+  }
+}
