@@ -36,6 +36,9 @@
 #include <BRep_Tool.hxx>
 #include <BRepTools.hxx>
 #include <Geom_Ellipse.hxx>
+#include <Geom_TrimmedCurve.hxx>
+#include <GC_MakeArcOfCircle.hxx>
+#include <BRepBuilderAPI_MakePolygon.hxx>
 #include <Geom_SurfaceOfRevolution.hxx>
 #include <Precision.hxx>
 #include <TopoDS.hxx>
@@ -635,6 +638,50 @@ TEST_F(DESTEP_ProviderTest, XdeBug_27722_EllipseRevolutionTopology)
   EXPECT_TRUE(isRestoredValid);
   EXPECT_FALSE(hasTopologyDifference);
   EXPECT_GT(CountShapeElements(aRestored, TopAbs_FACE), 0);
+}
+
+// A solid of revolution whose profile ends on the axis with an arc: the circle of the arc
+// crosses the axis, and is written whole. Its crossing inside the parameter range of the
+// read surface is its apex, where the missing degenerated edge has to be added.
+TEST_F(DESTEP_ProviderTest, RevolutionOfArcCrossingAxis_RoundTrip)
+{
+  for (const double aTipZ : {32.5, 20.8})
+  {
+    SCOPED_TRACE(::testing::Message() << "tip at z " << aTipZ);
+    const gp_Pnt aStart(15.0, 0.0, 10.0);
+    const gp_Pnt aTip(0.0, 0.0, aTipZ);
+    // An ogive tangent to the side at its start, or an arc bulging over a pit.
+    const occ::handle<Geom_TrimmedCurve> anArc =
+      aTipZ > 30.0 ? GC_MakeArcOfCircle(aStart, gp_Vec(0.0, 0.0, 1.0), aTip).Value()
+                   : GC_MakeArcOfCircle(aStart, gp_Pnt(6.75, 0.0, 22.0), aTip).Value();
+    BRepBuilderAPI_MakePolygon aPolygon(aTip,
+                                        gp_Pnt(0.0, 0.0, 0.0),
+                                        gp_Pnt(15.0, 0.0, 0.0),
+                                        aStart);
+    BRepBuilderAPI_MakeWire    aWire(aPolygon.Wire());
+    aWire.Add(BRepBuilderAPI_MakeEdge(anArc).Edge());
+    ASSERT_TRUE(aWire.IsDone());
+    const TopoDS_Face  aProfile = BRepBuilderAPI_MakeFace(aWire.Wire(), true).Face();
+    const TopoDS_Shape aSource =
+      BRepPrimAPI_MakeRevol(aProfile, gp_Ax1(gp_Pnt(0.0, 0.0, 0.0), gp_Dir(0.0, 0.0, 1.0))).Shape();
+    ASSERT_TRUE(BRepCheck_Analyzer(aSource).IsValid());
+
+    std::ostringstream           aWriteStream;
+    DE_Provider::WriteStreamList aWriteStreams;
+    aWriteStreams.Append(DE_Provider::WriteStreamNode("revol.step", aWriteStream));
+    ASSERT_TRUE(myProvider->Write(aWriteStreams, aSource));
+    std::istringstream          aReadStream(aWriteStream.str());
+    DE_Provider::ReadStreamList aReadStreams;
+    aReadStreams.Append(DE_Provider::ReadStreamNode("revol.step", aReadStream));
+    TopoDS_Shape aRestored;
+    ASSERT_TRUE(myProvider->Read(aReadStreams, aRestored));
+    EXPECT_TRUE(BRepCheck_Analyzer(aRestored).IsValid());
+
+    GProp_GProps aSourceProps, aRestoredProps;
+    BRepGProp::VolumeProperties(aSource, aSourceProps);
+    BRepGProp::VolumeProperties(aRestored, aRestoredProps);
+    EXPECT_NEAR(aRestoredProps.Mass(), aSourceProps.Mass(), 1.0e-6 * aSourceProps.Mass());
+  }
 }
 
 // Test stream-based document write and read operations
