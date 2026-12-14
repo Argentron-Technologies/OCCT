@@ -1283,6 +1283,53 @@ void BRepOffset_MakeOffset::MakeOffsetFaces(
   }
 }
 
+// Whether a round's offset (a cylinder, sphere or torus) collapses onto its axis, or to within
+// twice theTol of it: its neighbours then end within the tolerances of their vertices of where
+// they cross, which cannot be told apart from it, and the piece of either beyond the other is
+// not cut off. Nothing is built rather than a shape wrong by as much.
+
+static bool hasRoundOffsetBelowTolerance(
+  const NCollection_DataMap<TopoDS_Shape, BRepOffset_Offset, TopTools_ShapeMapHasher>& theMapSF,
+  const double                                                                         theTol)
+{
+  for (NCollection_DataMap<TopoDS_Shape, BRepOffset_Offset, TopTools_ShapeMapHasher>::Iterator anIt(
+         theMapSF);
+       anIt.More();
+       anIt.Next())
+  {
+    const BRepOffset_Offset& anOffset = anIt.Value();
+    if (anOffset.Status() == BRepOffset_Degenerated)
+    {
+      return true;
+    }
+    if (anOffset.Face().IsNull())
+    {
+      continue;
+    }
+    const BRepAdaptor_Surface aSurface(anOffset.Face(), false);
+    double                    aRadius = -1.0;
+    switch (aSurface.GetType())
+    {
+      case GeomAbs_Cylinder:
+        aRadius = aSurface.Cylinder().Radius();
+        break;
+      case GeomAbs_Sphere:
+        aRadius = aSurface.Sphere().Radius();
+        break;
+      case GeomAbs_Torus:
+        aRadius = aSurface.Torus().MinorRadius();
+        break;
+      default:
+        break;
+    }
+    if (aRadius >= 0.0 && aRadius <= 2.0 * theTol)
+    {
+      return true;
+    }
+  }
+  return false;
+}
+
 //=================================================================================================
 
 void BRepOffset_MakeOffset::BuildOffsetByInter(const Message_ProgressRange& theRange)
@@ -1337,6 +1384,11 @@ void BRepOffset_MakeOffset::BuildOffsetByInter(const Message_ProgressRange& theR
   if (!aPSOuter.More())
   {
     myError = BRepOffset_UserBreak;
+    return;
+  }
+  if (hasRoundOffsetBelowTolerance(MapSF, myTol))
+  {
+    myError = BRepOffset_UnknownError;
     return;
   }
   //--------------------------------------------------------------------
@@ -1919,53 +1971,6 @@ static bool isAlongCollapsedFace(
   for (const TopoDS_Shape& anAnc : theAnalyse.Ancestors(theEdge))
   {
     if (!anAnc.IsSame(theFace) && isCollapsedOffset(theMapSF, anAnc))
-    {
-      return true;
-    }
-  }
-  return false;
-}
-
-// Whether a round's offset (a cylinder, sphere or torus) collapses onto its axis, or to within
-// twice theTol of it: its neighbours then end within the tolerances of their vertices of where
-// they cross, which cannot be told apart from it, and the piece of either beyond the other is
-// not cut off. Nothing is built rather than a shape wrong by as much.
-
-static bool hasRoundOffsetBelowTolerance(
-  const NCollection_DataMap<TopoDS_Shape, BRepOffset_Offset, TopTools_ShapeMapHasher>& theMapSF,
-  const double                                                                         theTol)
-{
-  for (NCollection_DataMap<TopoDS_Shape, BRepOffset_Offset, TopTools_ShapeMapHasher>::Iterator anIt(
-         theMapSF);
-       anIt.More();
-       anIt.Next())
-  {
-    const BRepOffset_Offset& anOffset = anIt.Value();
-    if (anOffset.Status() == BRepOffset_Degenerated)
-    {
-      return true;
-    }
-    if (anOffset.Face().IsNull())
-    {
-      continue;
-    }
-    const BRepAdaptor_Surface aSurface(anOffset.Face(), false);
-    double                    aRadius = -1.0;
-    switch (aSurface.GetType())
-    {
-      case GeomAbs_Cylinder:
-        aRadius = aSurface.Cylinder().Radius();
-        break;
-      case GeomAbs_Sphere:
-        aRadius = aSurface.Sphere().Radius();
-        break;
-      case GeomAbs_Torus:
-        aRadius = aSurface.Torus().MinorRadius();
-        break;
-      default:
-        break;
-    }
-    if (aRadius >= 0.0 && aRadius <= 2.0 * theTol)
     {
       return true;
     }

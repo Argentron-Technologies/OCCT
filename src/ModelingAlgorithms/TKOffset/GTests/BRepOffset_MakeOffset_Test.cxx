@@ -1446,7 +1446,7 @@ TEST(BRepOffset_MakeOffsetTest, EllipticOffset_UsesRequestedSide)
 // offset collapses onto its axis. Its neighbours then meet where they cross: exact for
 // r - t = -1e-3 (an invalid shell before), and nothing is built, rather than a shape wrong
 // by up to the tolerance, when it collapses to within twice the tolerance, r = t included
-// (a construction error before).
+// (a construction error before, an exception from the intersection join).
 TEST(BRepOffset_MakeOffsetTest, ThickSolid_RoundsCollapsingToTheirAxis)
 {
   const double a = 40.0, b = 30.0, c = 20.0, t = 1.0, aTol = 1.0e-4;
@@ -1481,29 +1481,38 @@ TEST(BRepOffset_MakeOffsetTest, ThickSolid_RoundsCollapsingToTheirAxis)
     NCollection_List<TopoDS_Shape> aRemoved;
     aRemoved.Append(aTop);
 
-    BRepOffsetAPI_MakeThickSolid aMaker;
-    aMaker.MakeThickSolidByJoin(aFillet.Shape(),
-                                aRemoved,
-                                -t,
-                                aTol,
-                                BRepOffset_Skin,
-                                true,
-                                false,
-                                GeomAbs_Arc,
-                                true);
-    if (std::abs(r - t) <= 2.0 * aTol)
+    for (const GeomAbs_JoinType aJoin : {GeomAbs_Arc, GeomAbs_Intersection})
     {
-      EXPECT_FALSE(aMaker.IsDone());
-      continue;
+      SCOPED_TRACE(aJoin == GeomAbs_Arc ? "arc" : "intersection");
+      BRepOffsetAPI_MakeThickSolid aMaker;
+      aMaker.MakeThickSolidByJoin(aFillet.Shape(),
+                                  aRemoved,
+                                  -t,
+                                  aTol,
+                                  BRepOffset_Skin,
+                                  true,
+                                  false,
+                                  aJoin,
+                                  true);
+      if (std::abs(r - t) <= 2.0 * aTol)
+      {
+        EXPECT_FALSE(aMaker.IsDone());
+        continue;
+      }
+      // Exact, or refused by the intersection join (as nearer r = t); never wrong.
+      if (aJoin == GeomAbs_Intersection && !aMaker.IsDone())
+      {
+        continue;
+      }
+      ASSERT_TRUE(aMaker.IsDone());
+      EXPECT_TRUE(BRepCheck_Analyzer(aMaker.Shape()).IsValid());
+      const double anInner = std::max(r - t, 0.0);
+      const double anOut   = a * b - (4.0 - M_PI) * r * r;
+      const double anIn    = (a - 2.0 * t) * (b - 2.0 * t) - (4.0 - M_PI) * anInner * anInner;
+      const double anExact = anOut * c - anIn * (c - t);
+      GProp_GProps aProps;
+      BRepGProp::VolumeProperties(aMaker.Shape(), aProps);
+      EXPECT_NEAR(aProps.Mass(), anExact, 1.0e-9 * anExact);
     }
-    ASSERT_TRUE(aMaker.IsDone());
-    EXPECT_TRUE(BRepCheck_Analyzer(aMaker.Shape()).IsValid());
-    const double anInner = std::max(r - t, 0.0);
-    const double anOut   = a * b - (4.0 - M_PI) * r * r;
-    const double anIn    = (a - 2.0 * t) * (b - 2.0 * t) - (4.0 - M_PI) * anInner * anInner;
-    const double anExact = anOut * c - anIn * (c - t);
-    GProp_GProps aProps;
-    BRepGProp::VolumeProperties(aMaker.Shape(), aProps);
-    EXPECT_NEAR(aProps.Mass(), anExact, 1.0e-9 * anExact);
   }
 }
