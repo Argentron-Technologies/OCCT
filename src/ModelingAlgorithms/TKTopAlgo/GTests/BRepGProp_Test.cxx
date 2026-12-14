@@ -56,6 +56,8 @@
 #include <TopoDS_Edge.hxx>
 #include <TopoDS_Face.hxx>
 #include <TopoDS_Shape.hxx>
+#include <TopoDS_Shell.hxx>
+#include <TopoDS_Solid.hxx>
 
 #include <gtest/gtest.h>
 
@@ -682,4 +684,72 @@ TEST(BRepGPropTest, AdaptiveTrimmedBSplineSurface_DenseKnots)
   EXPECT_NEAR(aProperties.CentreOfMass().X(), aNbIntervals / 3.0, 1.0e-10);
   EXPECT_NEAR(aProperties.CentreOfMass().Y(), 2.0 / 3.0, 1.0e-12);
   EXPECT_NEAR(aProperties.CentreOfMass().Z(), 0.0, 1.0e-12);
+}
+
+// A torus as a rational B-spline of 15 spans around its axis and 4 around its tube, its
+// one face closed both ways: the volume by the default rule is 2 pi^2 R r^2, as it is
+// by the adaptive one.
+TEST(BRepGPropTest, VolumeProperties_RationalBSplineOfManySpans)
+{
+  const double R = 10.0, r = 1.0;
+  const int    aNbUSpans = 15, aNbVSpans = 4;
+  const double aUHalf = M_PI / aNbUSpans, aVHalf = M_PI / aNbVSpans;
+
+  NCollection_Array2<gp_Pnt> aPoles(1, 2 * aNbUSpans + 1, 1, 2 * aNbVSpans + 1);
+  NCollection_Array2<double> aWeights(1, 2 * aNbUSpans + 1, 1, 2 * aNbVSpans + 1);
+  for (int i = 0; i <= 2 * aNbUSpans; ++i)
+  {
+    // Around the axis: the poles of arcs of 2 aUHalf, the middle ones out by 1 / cos.
+    const double anAlpha = i * aUHalf;
+    const double aRho    = (i % 2 == 0) ? 1.0 : 1.0 / std::cos(aUHalf);
+    const double aWU     = (i % 2 == 0) ? 1.0 : std::cos(aUHalf);
+    for (int j = 0; j <= 2 * aNbVSpans; ++j)
+    {
+      // Around the tube, likewise.
+      const double aBeta = j * aVHalf;
+      const double aSig  = (j % 2 == 0) ? 1.0 : 1.0 / std::cos(aVHalf);
+      const double aWV   = (j % 2 == 0) ? 1.0 : std::cos(aVHalf);
+      const double aX    = R + r * aSig * std::cos(aBeta);
+      const double aZ    = r * aSig * std::sin(aBeta);
+      aPoles(i + 1, j + 1) =
+        gp_Pnt(aX * aRho * std::cos(anAlpha), aX * aRho * std::sin(anAlpha), aZ);
+      aWeights(i + 1, j + 1) = aWU * aWV;
+    }
+  }
+  const auto aKnotsOf = [](const int                   theNbSpans,
+                           NCollection_Array1<double>& theKnots,
+                           NCollection_Array1<int>&    theMults) {
+    theKnots.Resize(1, theNbSpans + 1, false);
+    theMults.Resize(1, theNbSpans + 1, false);
+    for (int k = 0; k <= theNbSpans; ++k)
+    {
+      theKnots(k + 1) = k;
+      theMults(k + 1) = (k == 0 || k == theNbSpans) ? 3 : 2;
+    }
+  };
+  NCollection_Array1<double> aUKnots(1, 1), aVKnots(1, 1);
+  NCollection_Array1<int>    aUMults(1, 1), aVMults(1, 1);
+  aKnotsOf(aNbUSpans, aUKnots, aUMults);
+  aKnotsOf(aNbVSpans, aVKnots, aVMults);
+  const occ::handle<Geom_BSplineSurface> aSurface =
+    new Geom_BSplineSurface(aPoles, aWeights, aUKnots, aVKnots, aUMults, aVMults, 2, 2);
+
+  BRepBuilderAPI_MakeFace aFaceBuilder(aSurface, Precision::Confusion());
+  ASSERT_TRUE(aFaceBuilder.IsDone());
+  BRep_Builder aBuilder;
+  TopoDS_Shell aShell;
+  aBuilder.MakeShell(aShell);
+  aBuilder.Add(aShell, aFaceBuilder.Face());
+  aShell.Closed(true);
+  TopoDS_Solid aSolid;
+  aBuilder.MakeSolid(aSolid);
+  aBuilder.Add(aSolid, aShell);
+  ASSERT_TRUE(BRepCheck_Analyzer(aSolid).IsValid());
+
+  const double anExact = 2.0 * M_PI * M_PI * R * r * r;
+  GProp_GProps aDefault, anAdaptive;
+  BRepGProp::VolumeProperties(aSolid, aDefault);
+  BRepGProp::VolumeProperties(aSolid, anAdaptive, 1.0e-9);
+  EXPECT_NEAR(std::abs(anAdaptive.Mass()), anExact, 1.0e-6 * anExact);
+  EXPECT_NEAR(std::abs(aDefault.Mass()), anExact, 1.0e-6 * anExact);
 }
