@@ -1841,3 +1841,60 @@ TEST(BRepOffset_MakeOffsetTest, ThickSolid_OutwardsOpeningTangentToRounds)
     EXPECT_FALSE(aThickByRound.IsDone());
   }
 }
+
+//=================================================================================================
+// Offsets of their own that cannot be honoured are refused, not replaced by others: a box
+// 60 x 40 x 30 with edges rounded at 6 and its side x = 30 kept where it is.
+// - Every edge rounded, join by arcs: faces joined without an arc move together, here all of
+//   them, so the side's offset of 0 would be given to every face and the box come back as it
+//   was, when the others were asked to move by -2.
+// - The top edges rounded, moved out by 2: the offset of the round along the side passes the
+//   side's plane, crossing it instead of leaving a step to close; joining them by a step gave
+//   a valid shape 1227 too large.
+
+TEST(BRepOffset_MakeOffsetTest, FaceOffsetsThatCannotBeHonouredAreRefused)
+{
+  for (const bool isAllEdges : {true, false})
+  {
+    SCOPED_TRACE(isAllEdges ? "every edge rounded, join by arcs" : "top edges rounded, outwards");
+    BRepPrimAPI_MakeBox      aBox(gp_Pnt(-30.0, -20.0, 0.0), 60.0, 40.0, 30.0);
+    BRepFilletAPI_MakeFillet aFillet(aBox.Shape());
+    for (TopExp_Explorer anExp(aBox.Shape(), TopAbs_EDGE); anExp.More(); anExp.Next())
+    {
+      const BRepAdaptor_Curve aCurve(TopoDS::Edge(anExp.Current()));
+      const gp_Pnt            aP1 = aCurve.Value(aCurve.FirstParameter());
+      const gp_Pnt            aP2 = aCurve.Value(aCurve.LastParameter());
+      if (isAllEdges || (aP1.Z() > 30.0 - 1.e-7 && aP2.Z() > 30.0 - 1.e-7))
+      {
+        aFillet.Add(6.0, TopoDS::Edge(anExp.Current()));
+      }
+    }
+    aFillet.Build();
+    ASSERT_TRUE(aFillet.IsDone());
+    const TopoDS_Shape aShape = aFillet.Shape();
+
+    TopoDS_Face aSide;
+    for (TopExp_Explorer anExp(aShape, TopAbs_FACE); anExp.More(); anExp.Next())
+    {
+      GProp_GProps aProps;
+      BRepGProp::SurfaceProperties(anExp.Current(), aProps);
+      if (std::abs(aProps.CentreOfMass().X() - 30.0) < 1.e-7)
+      {
+        aSide = TopoDS::Face(anExp.Current());
+      }
+    }
+    ASSERT_FALSE(aSide.IsNull());
+
+    BRepOffset_MakeOffset anOffsetMaker;
+    anOffsetMaker.Initialize(aShape,
+                             isAllEdges ? -2.0 : 2.0,
+                             1.e-4,
+                             BRepOffset_Skin,
+                             true,
+                             false,
+                             isAllEdges ? GeomAbs_Arc : GeomAbs_Intersection);
+    anOffsetMaker.SetOffsetOnFace(aSide, 0.0);
+    anOffsetMaker.MakeOffsetShape();
+    EXPECT_FALSE(anOffsetMaker.IsDone());
+  }
+}
