@@ -889,7 +889,9 @@ void BRepOffset_MakeOffset::MakeOffsetShape(const Message_ProgressRange& theRang
   // There are possible second variant: analytical continuation of arcsin.
   double TolAngleCoeff = std::min(myTol / (std::abs(myOffset * 0.5) + Precision::Confusion()), 1.0);
   double TolAngle      = 4 * std::asin(TolAngleCoeff);
-  if ((myJoin == GeomAbs_Intersection) && myInter && myIsPlanar)
+  // Tangent faces of different offsets leave a gap between their offsets, closed by a
+  // face through their edge: whatever the surfaces, when faces have their own offsets.
+  if ((myJoin == GeomAbs_Intersection) && ((myInter && myIsPlanar) || !myFaceOffset.IsEmpty()))
   {
     myAnalyse.SetOffsetValue(myOffset);
     myAnalyse.SetFaceOffsetMap(myFaceOffset);

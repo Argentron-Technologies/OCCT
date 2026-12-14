@@ -1556,3 +1556,53 @@ TEST(BRepOffset_MakeOffsetTest, ReusedAlgorithmForgetsItsLastRun)
   BRepGProp::VolumeProperties(aReused.Shape(), aReusedProps);
   EXPECT_NEAR(aReusedProps.Mass(), anExpected, 1.0e-6 * anExpected);
 }
+
+//=================================================================================================
+// Faces of their own offsets tangent to faces of other offsets, on a solid not all planar: a
+// box 60 x 40 x 30 with its vertical edges rounded at radius 6, offset inwards by 2 but for its
+// side x = 30, kept where it is. The offsets of the rounds next to the side end 2 short of it,
+// and the gap is closed by faces along the side's normal through its edges with the rounds.
+
+TEST(BRepOffset_MakeOffsetTest, FaceOffsetsAcrossTangentEdgesOfCurvedFaces)
+{
+  BRepPrimAPI_MakeBox      aBox(gp_Pnt(-30.0, -20.0, 0.0), 60.0, 40.0, 30.0);
+  BRepFilletAPI_MakeFillet aFillet(aBox.Shape());
+  for (TopExp_Explorer anExp(aBox.Shape(), TopAbs_EDGE); anExp.More(); anExp.Next())
+  {
+    const BRepAdaptor_Curve aCurve(TopoDS::Edge(anExp.Current()));
+    if (aCurve.Line().Direction().IsParallel(gp::DZ(), 1.e-9))
+    {
+      aFillet.Add(6.0, TopoDS::Edge(anExp.Current()));
+    }
+  }
+  aFillet.Build();
+  ASSERT_TRUE(aFillet.IsDone());
+  const TopoDS_Shape aShape = aFillet.Shape();
+
+  TopoDS_Face aSide;
+  for (TopExp_Explorer anExp(aShape, TopAbs_FACE); anExp.More(); anExp.Next())
+  {
+    GProp_GProps aProps;
+    BRepGProp::SurfaceProperties(anExp.Current(), aProps);
+    if (std::abs(aProps.CentreOfMass().X() - 30.0) < 1.e-7)
+    {
+      aSide = TopoDS::Face(anExp.Current());
+    }
+  }
+  ASSERT_FALSE(aSide.IsNull());
+
+  BRepOffset_MakeOffset anOffsetMaker;
+  anOffsetMaker.Initialize(aShape, -2.0, 1.e-4, BRepOffset_Skin, true, false, GeomAbs_Intersection);
+  anOffsetMaker.SetOffsetOnFace(aSide, 0.0);
+  anOffsetMaker.MakeOffsetShape();
+  ASSERT_TRUE(anOffsetMaker.IsDone());
+  EXPECT_TRUE(BRepCheck_Analyzer(anOffsetMaker.Shape()).IsValid());
+
+  // The offset of the box, 56 x 36 x 26 with its vertical edges rounded at radius 4, and the
+  // block 2 x 28 x 26 between its side x = 28, between the rounds, and the side kept.
+  const double anExpected =
+    (56.0 * 36.0 - 4.0 * (1.0 - M_PI / 4.0) * 16.0) * 26.0 + 2.0 * 28.0 * 26.0;
+  GProp_GProps aProps;
+  BRepGProp::VolumeProperties(anOffsetMaker.Shape(), aProps);
+  EXPECT_NEAR(std::abs(aProps.Mass()), anExpected, 1.e-5 * anExpected);
+}

@@ -412,12 +412,16 @@ void BRepOffset_Analyse::TreatTangentFaces(const NCollection_List<TopoDS_Shape>&
 
     const double* pOffsetVal1  = myFaceOffsetMap.Seek(aF1);
     const double* pOffsetVal2  = myFaceOffsetMap.Seek(aF2);
-    const double  anOffsetVal1 = pOffsetVal1 ? std::abs(*pOffsetVal1) : myOffset;
-    const double  anOffsetVal2 = pOffsetVal2 ? std::abs(*pOffsetVal2) : myOffset;
+    const double  anOffsetVal1 = pOffsetVal1 ? std::abs(*pOffsetVal1) : std::abs(myOffset);
+    const double  anOffsetVal2 = pOffsetVal2 ? std::abs(*pOffsetVal2) : std::abs(myOffset);
     if (anOffsetVal1 != anOffsetVal2)
     {
       BRep_Builder().Add(aCETangent, aE);
-      anEdgeOffsetMap.Bind(aE, std::max(anOffsetVal1, anOffsetVal2));
+      // The signed offset of the face of larger offset: the gap between the offsets lies
+      // on its side.
+      const double aSigned1 = pOffsetVal1 ? *pOffsetVal1 : myOffset;
+      const double aSigned2 = pOffsetVal2 ? *pOffsetVal2 : myOffset;
+      anEdgeOffsetMap.Bind(aE, anOffsetVal1 > anOffsetVal2 ? aSigned1 : aSigned2);
 
       const TopoDS_Shape& aFMin = anOffsetVal1 < anOffsetVal2 ? aF1 : aF2;
       for (TopoDS_Iterator itV(aE); itV.More(); itV.Next())
@@ -569,7 +573,11 @@ void BRepOffset_Analyse::TreatTangentFaces(const NCollection_List<TopoDS_Shape>&
         {
           BRep_Builder().Add(aBlock, aE2.Oriented(TopAbs_FORWARD));
           aMFence.Add(aE2);
-          anOffset = std::max(anOffset, anEdgeOffsetMap.Find(aE2));
+          const double anOffset2 = anEdgeOffsetMap.Find(aE2);
+          if (std::abs(anOffset2) > std::abs(anOffset))
+          {
+            anOffset = anOffset2;
+          }
         }
       }
 
@@ -600,8 +608,8 @@ void BRepOffset_Analyse::TreatTangentFaces(const NCollection_List<TopoDS_Shape>&
 
         const double* pOffsetVal1  = myFaceOffsetMap.Seek(aF1);
         const double* pOffsetVal2  = myFaceOffsetMap.Seek(aF2);
-        const double  anOffsetVal1 = pOffsetVal1 ? std::abs(*pOffsetVal1) : myOffset;
-        const double  anOffsetVal2 = pOffsetVal2 ? std::abs(*pOffsetVal2) : myOffset;
+        const double  anOffsetVal1 = pOffsetVal1 ? std::abs(*pOffsetVal1) : std::abs(myOffset);
+        const double  anOffsetVal2 = pOffsetVal2 ? std::abs(*pOffsetVal2) : std::abs(myOffset);
 
         const TopoDS_Shape& aFToRemove = anOffsetVal1 > anOffsetVal2 ? aF1 : aF2;
         const TopoDS_Shape& aFOpposite = anOffsetVal1 > anOffsetVal2 ? aF2 : aF1;
@@ -637,7 +645,9 @@ void BRepOffset_Analyse::TreatTangentFaces(const NCollection_List<TopoDS_Shape>&
 
           gp_Vec aBN(aPOnE, aPInF);
 
-          if (aBN.Dot(aDN) < 0)
+          // Outwards, the offset solid lies on the side of the face of smaller offset;
+          // inwards, on the other side.
+          if (aBN.Dot(aDN) * anOffset < 0)
           {
             aFNew.Reverse();
           }
@@ -783,11 +793,36 @@ void BRepOffset_Analyse::TreatTangentFaces(const NCollection_List<TopoDS_Shape>&
         aLFOpposite.Append(aFToRemove);
         myAncestors.Add(aEOpposite, aLFOpposite);
         myMapEdgeType.Bind(aEOpposite, NCollection_List<BRepOffset_Interval>());
-        EdgeAnalyse(aEOpposite,
-                    aFNew,
-                    TopoDS::Face(aFToRemove),
-                    aSinTol,
-                    myMapEdgeType(aEOpposite));
+        // The opposite edge lies on the offset of the face, not on the face, where
+        // its p-curve can be computed only if the face is planar. The faces meet
+        // along it at the angle supplementary to the one they make along the tangent
+        // edge, which lies on both: the new face lies on the other side of the edge.
+        if (BRepAdaptor_Surface(TopoDS::Face(aFToRemove), false).GetType() == GeomAbs_Plane)
+        {
+          EdgeAnalyse(aEOpposite,
+                      aFNew,
+                      TopoDS::Face(aFToRemove),
+                      aSinTol,
+                      myMapEdgeType(aEOpposite));
+        }
+        else
+        {
+          EdgeAnalyse(aE, aFNew, TopoDS::Face(aFToRemove), aSinTol, myMapEdgeType(aEOpposite));
+          for (NCollection_List<BRepOffset_Interval>::Iterator anItI(myMapEdgeType(aEOpposite));
+               anItI.More();
+               anItI.Next())
+          {
+            BRepOffset_Interval& anInterval = anItI.ChangeValue();
+            if (anInterval.Type() == ChFiDS_Convex)
+            {
+              anInterval.Type(ChFiDS_Concave);
+            }
+            else if (anInterval.Type() == ChFiDS_Concave)
+            {
+              anInterval.Type(ChFiDS_Convex);
+            }
+          }
+        }
 
         NCollection_DataMap<TopoDS_Shape, TopoDS_Shape, TopTools_ShapeMapHasher>* pEEMap =
           myReplacement.ChangeSeek(aFToRemove);

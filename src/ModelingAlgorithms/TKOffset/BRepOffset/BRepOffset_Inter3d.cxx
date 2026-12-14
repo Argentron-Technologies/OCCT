@@ -471,21 +471,23 @@ void BRepOffset_Inter3d::ConnexIntByInt(
   NCollection_List<TopoDS_Shape>::Iterator                      it, it1, itF1, itF2;
   //
   TopExp::MapShapes(SI, TopAbs_EDGE, VEmap);
+  // The edges of the faces closing the gaps between tangent faces of different
+  // offsets, whatever the surfaces.
+  aNb = VEmap.Extent();
+  for (i = 1; i <= aNb; ++i)
+  {
+    const TopoDS_Edge& aE    = TopoDS::Edge(VEmap(i));
+    TopoDS_Shape       aFGen = Analyse.Generated(aE);
+    if (!aFGen.IsNull())
+    {
+      TopExp::MapShapes(aFGen, TopAbs_EDGE, VEmap);
+    }
+  }
   // Take the vertices for treatment
   Message_ProgressScope aPSOuter(theRange, nullptr, 10);
   if (bIsPlanar)
   {
     aNb = VEmap.Extent();
-    for (i = 1; i <= aNb; ++i)
-    {
-      const TopoDS_Edge& aE    = TopoDS::Edge(VEmap(i));
-      TopoDS_Shape       aFGen = Analyse.Generated(aE);
-      if (!aFGen.IsNull())
-      {
-        TopExp::MapShapes(aFGen, TopAbs_EDGE, VEmap);
-      }
-    }
-
     // Add vertices for treatment
     TopExp::MapShapes(SI, TopAbs_VERTEX, VEmap);
 
