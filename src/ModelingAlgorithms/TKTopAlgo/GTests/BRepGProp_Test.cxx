@@ -56,7 +56,9 @@
 #include <TopoDS_Edge.hxx>
 #include <TopoDS_Face.hxx>
 #include <TopoDS_Shape.hxx>
+#include <BRepPrimAPI_MakePrism.hxx>
 #include <TopoDS_Shell.hxx>
+#include <TopoDS_Wire.hxx>
 #include <TopoDS_Solid.hxx>
 
 #include <gtest/gtest.h>
@@ -684,6 +686,42 @@ TEST(BRepGPropTest, AdaptiveTrimmedBSplineSurface_DenseKnots)
   EXPECT_NEAR(aProperties.CentreOfMass().X(), aNbIntervals / 3.0, 1.0e-10);
   EXPECT_NEAR(aProperties.CentreOfMass().Y(), 2.0 / 3.0, 1.0e-12);
   EXPECT_NEAR(aProperties.CentreOfMass().Z(), 0.0, 1.0e-12);
+}
+
+// A disc bounded by its circle given as a rational B-spline of several spans, as STEP files
+// often give circles, on a plane, and the cylinder it sweeps: their area and volume by the
+// default rule are pi r^2 and pi r^2 h, as they are by the adaptive one.
+TEST(BRepGPropTest, Properties_BoundaryRationalBSplineOfManySpans)
+{
+  const double R = 10.0, H = 20.0;
+  // Of degree 2, over the square of side 2 R: 4 spans, the corners weighted 1 / sqrt(2).
+  NCollection_Array1<gp_Pnt> aPoles(1, 9);
+  NCollection_Array1<double> aWeights(1, 9);
+  for (int i = 0; i <= 8; ++i)
+  {
+    const double anAngle = i * M_PI / 4.0;
+    const double aScale  = (i % 2 == 0) ? 1.0 : M_SQRT2;
+    aPoles(i + 1)   = gp_Pnt(R * aScale * std::cos(anAngle), R * aScale * std::sin(anAngle), 0.0);
+    aWeights(i + 1) = (i % 2 == 0) ? 1.0 : M_SQRT1_2;
+  }
+  NCollection_Array1<double> aKnots(1, 5);
+  NCollection_Array1<int>    aMults(1, 5);
+  for (int k = 0; k <= 4; ++k)
+  {
+    aKnots(k + 1) = 0.25 * k;
+    aMults(k + 1) = (k == 0 || k == 4) ? 3 : 2;
+  }
+  const occ::handle<Geom_BSplineCurve> aCircle =
+    new Geom_BSplineCurve(aPoles, aWeights, aKnots, aMults, 2);
+  const TopoDS_Wire  aWire     = BRepBuilderAPI_MakeWire(BRepBuilderAPI_MakeEdge(aCircle)).Wire();
+  const TopoDS_Face  aDisc     = BRepBuilderAPI_MakeFace(gp_Pln(gp::XOY()), aWire).Face();
+  const TopoDS_Shape aCylinder = BRepPrimAPI_MakePrism(aDisc, gp_Vec(0.0, 0.0, H)).Shape();
+
+  GProp_GProps anArea, aVolume;
+  BRepGProp::SurfaceProperties(aDisc, anArea);
+  BRepGProp::VolumeProperties(aCylinder, aVolume);
+  EXPECT_NEAR(anArea.Mass(), M_PI * R * R, 1.0e-6 * M_PI * R * R);
+  EXPECT_NEAR(aVolume.Mass(), M_PI * R * R * H, 1.0e-6 * M_PI * R * R * H);
 }
 
 // A torus as a rational B-spline of 15 spans around its axis and 4 around its tube, its

@@ -29,8 +29,12 @@
 #include <NCollection_Array1.hxx>
 #include <NCollection_LocalArray.hxx>
 #include <math_Vector.hxx>
+#include <BRep_Tool.hxx>
 #include <BRepAdaptor_Surface.hxx>
+#include <Geom2d_BSplineCurve.hxx>
+#include <Geom2dAdaptor_Curve.hxx>
 #include <Geom_BSplineSurface.hxx>
+#include <TopoDS_Edge.hxx>
 #include <gp_Pnt2d.hxx>
 #include <gp_Vec2d.hxx>
 
@@ -205,13 +209,14 @@ static double MultInf(const double theA, const double theB)
 }
 
 //=================================================================================================
-// A B-spline surface is smooth only between its knots: a Gauss rule spanning knots loses
-// its order there, and a rule of fixed size over many spans leaves errors the volume, an
-// integral of large terms of opposite signs over a closed shell, then multiplies. Its
-// integrals are taken span by span.
+// A B-spline, or a surface swept from one, is smooth only between its knots: a Gauss rule
+// spanning them loses its order there, and a rule of fixed size over many spans leaves
+// errors the volume, an integral of large terms of opposite signs over a closed shell, then
+// multiplies. The integrals are taken between the breaks of continuity of the surface and of
+// the boundary curves, the breaks given by their adaptors.
 
-// The knots of the face's surface in U and V when it is a B-spline with more than one span in
-// either; false otherwise, the face then integrated as a whole.
+// The bounds of the intervals of continuity C2 of the face's surface in U and V, a direction
+// of one interval left empty; false when both are.
 static bool knotsOfBSplineFace(const BRepGProp_Face& theSurface,
                                std::vector<double>&  theUKnots,
                                std::vector<double>&  theVKnots)
@@ -219,18 +224,21 @@ static bool knotsOfBSplineFace(const BRepGProp_Face& theSurface,
   theUKnots.clear();
   theVKnots.clear();
   const BRepAdaptor_Surface aSurface(theSurface.GetFace(), false);
-  if (aSurface.GetType() != GeomAbs_BSplineSurface)
+  const int                 aNbU = aSurface.NbUIntervals(GeomAbs_C2);
+  const int                 aNbV = aSurface.NbVIntervals(GeomAbs_C2);
+  if (aNbU > 1)
   {
-    return false;
+    NCollection_Array1<double> anIntervals(1, aNbU + 1);
+    aSurface.UIntervals(anIntervals, GeomAbs_C2);
+    theUKnots.assign(anIntervals.begin(), anIntervals.end());
   }
-  const occ::handle<Geom_BSplineSurface> aBSpline = aSurface.BSpline();
-  if (aBSpline.IsNull() || (aBSpline->NbUKnots() < 3 && aBSpline->NbVKnots() < 3))
+  if (aNbV > 1)
   {
-    return false;
+    NCollection_Array1<double> anIntervals(1, aNbV + 1);
+    aSurface.VIntervals(anIntervals, GeomAbs_C2);
+    theVKnots.assign(anIntervals.begin(), anIntervals.end());
   }
-  theUKnots.assign(aBSpline->UKnots().begin(), aBSpline->UKnots().end());
-  theVKnots.assign(aBSpline->VKnots().begin(), aBSpline->VKnots().end());
-  return true;
+  return !theUKnots.empty() || !theVKnots.empty();
 }
 
 // The bounds of the pieces from theA to theB, in that order, between the sorted breaks
@@ -337,19 +345,35 @@ static void crossingsOfKnots(const BRepGProp_Face&      theSurface,
   }
 }
 
-// The breaks of the boundary curve loaded in theSurface: its own knots, and where it crosses
-// the surface's knots in v.
+// The breaks of theEdge, loaded in theSurface as the boundary: those of continuity C2 of its
+// p-curve, as BRepGProp_Face::Load() parametrizes it, and where it crosses the surface's
+// breaks in v.
 static void breaksOfBoundary(const BRepGProp_Face&      theSurface,
+                             const TopoDS_Edge&         theEdge,
                              const double               theL1,
                              const double               theL2,
                              const std::vector<double>& theVKnots,
                              std::vector<double>&       theBreaks)
 {
   theBreaks.clear();
-  const int                  aNbSubs = theSurface.LIntSubs();
-  NCollection_Array1<double> aKnots(1, aNbSubs + 1);
-  theSurface.LKnots(aKnots);
-  theBreaks.assign(aKnots.begin(), aKnots.end());
+  double                          aFirst = 0.0, aLast = 0.0;
+  const occ::handle<Geom2d_Curve> aPCurve =
+    BRep_Tool::CurveOnSurface(theEdge, theSurface.GetFace(), aFirst, aLast);
+  if (!aPCurve.IsNull())
+  {
+    const Geom2dAdaptor_Curve anAdaptor(aPCurve, aFirst, aLast);
+    const int                 aNb = anAdaptor.NbIntervals(GeomAbs_C2);
+    if (aNb > 1)
+    {
+      NCollection_Array1<double> anIntervals(1, aNb + 1);
+      anAdaptor.Intervals(anIntervals, GeomAbs_C2);
+      const bool isReversed = theEdge.Orientation() == TopAbs_REVERSED;
+      for (const double aBreak : anIntervals)
+      {
+        theBreaks.push_back(isReversed ? aPCurve->ReversedParameter(aBreak) : aBreak);
+      }
+    }
+  }
   crossingsOfKnots(theSurface, theL1, theL2, theVKnots, theBreaks);
   std::sort(theBreaks.begin(), theBreaks.end());
 }
@@ -1230,15 +1254,22 @@ void BRepGProp_Gauss::Compute(BRepGProp_Face&   theSurface,
 
   const int NbGaussgp_Pnts = std::max(NbUGaussgp_Pnts, NbVGaussgp_Pnts);
 
+  // Taken span by span as the volume is (see there).
+  std::vector<double> aUKnots, aVKnots, aLBreaks, aLBounds, aUBounds;
+  const bool          isBySpans = knotsOfBSplineFace(theSurface, aUKnots, aVKnots);
+  const int aNbUPoints = isBySpans
+                           ? orderOfPiece(NbGaussgp_Pnts, std::max<size_t>(1, aUKnots.size() - 1))
+                           : NbGaussgp_Pnts;
+
   // Number of Gauss points for the integration on the face
   NCollection_LocalArray<double, THE_GAUSS_INLINE_SIZE> aGaussSPVStorage(
-    static_cast<size_t>(NbGaussgp_Pnts));
+    static_cast<size_t>(aNbUPoints));
   NCollection_LocalArray<double, THE_GAUSS_INLINE_SIZE> aGaussSWVStorage(
-    static_cast<size_t>(NbGaussgp_Pnts));
+    static_cast<size_t>(aNbUPoints));
   NCollection_Array1<double> GaussSPV = aGaussSPVStorage.ToArray1();
   NCollection_Array1<double> GaussSWV = aGaussSWVStorage.ToArray1();
-  initGaussPoints(NbGaussgp_Pnts, aGaussSPVStorage);
-  initGaussWeights(NbGaussgp_Pnts, aGaussSWVStorage);
+  initGaussPoints(aNbUPoints, aGaussSPVStorage);
+  initGaussWeights(aNbUPoints, aGaussSWVStorage);
 
   BRepGProp_Gauss::Inertia                              anInertia;
   NCollection_LocalArray<double, THE_GAUSS_INLINE_SIZE> aGaussCPStorage;
@@ -1254,6 +1285,12 @@ void BRepGProp_Gauss::Compute(BRepGProp_Face&   theSurface,
 
     NbCGaussgp_Pnts = std::max(NbCGaussgp_Pnts, NbGaussgp_Pnts);
 
+    const double l1 = theSurface.FirstParameter();
+    const double l2 = theSurface.LastParameter();
+    breaksOfBoundary(theSurface, theDomain.Value(), l1, l2, aVKnots, aLBreaks);
+    piecesBetween(l1, l2, aLBreaks, aLBounds);
+    NbCGaussgp_Pnts = orderOfPiece(NbCGaussgp_Pnts, aLBounds.size() - 1);
+
     initGaussPoints(NbCGaussgp_Pnts, aGaussCPStorage);
     initGaussWeights(NbCGaussgp_Pnts, aGaussCWStorage);
     NCollection_Array1<double> GaussCP =
@@ -1261,46 +1298,59 @@ void BRepGProp_Gauss::Compute(BRepGProp_Face&   theSurface,
     NCollection_Array1<double> GaussCW =
       prepareArray(aGaussCWStorage, static_cast<size_t>(NbCGaussgp_Pnts));
 
-    const double l1 = theSurface.FirstParameter();
-    const double l2 = theSurface.LastParameter();
-    const double lm = 0.5 * (l2 + l1);
-    const double lr = 0.5 * (l2 - l1);
-
-    BRepGProp_Gauss::Inertia aCInertia;
-    for (size_t i = 0; i < static_cast<size_t>(NbCGaussgp_Pnts); ++i)
+    for (size_t aLPiece = 0; aLPiece + 1 < aLBounds.size(); ++aLPiece)
     {
-      const double l = lm + lr * GaussCP.At(i);
+      const double lm = 0.5 * (aLBounds[aLPiece + 1] + aLBounds[aLPiece]);
+      const double lr = 0.5 * (aLBounds[aLPiece + 1] - aLBounds[aLPiece]);
 
-      gp_Pnt2d Puv;
-      gp_Vec2d Vuv;
-      theSurface.D12d(l, Puv, Vuv);
-
-      const double v = Puv.Y();
-      u2             = Puv.X();
-
-      const double Dul = Vuv.Y() * GaussCW.At(i);
-      const double um  = 0.5 * (u2 + u1);
-      const double ur  = 0.5 * (u2 - u1);
-
-      BRepGProp_Gauss::Inertia aLocalInertia;
-      for (size_t j = 0; j < static_cast<size_t>(NbGaussgp_Pnts); ++j)
+      BRepGProp_Gauss::Inertia aCInertia;
+      for (size_t i = 0; i < static_cast<size_t>(NbCGaussgp_Pnts); ++i)
       {
-        const double u       = add(um, mult(ur, GaussSPV.At(j)));
-        const double aWeight = Dul * GaussSWV.At(j);
+        const double l = lm + lr * GaussCP.At(i);
 
-        gp_Pnt aPoint;
-        gp_Vec aNormal;
-        theSurface.Normal(u, v, aPoint, aNormal);
+        gp_Pnt2d Puv;
+        gp_Vec2d Vuv;
+        theSurface.D12d(l, Puv, Vuv);
 
-        computeSInertiaOfElementaryPart(aPoint, aNormal, theLocation, aWeight, aLocalInertia);
+        const double v = Puv.Y();
+        u2             = Puv.X();
+
+        const double Dul = Vuv.Y() * GaussCW.At(i);
+        if (isBySpans)
+        {
+          piecesBetween(u1, u2, aUKnots, aUBounds);
+        }
+        else
+        {
+          aUBounds.assign({u1, u2});
+        }
+
+        for (size_t aUPiece = 0; aUPiece + 1 < aUBounds.size(); ++aUPiece)
+        {
+          const double um = 0.5 * (aUBounds[aUPiece + 1] + aUBounds[aUPiece]);
+          const double ur = 0.5 * (aUBounds[aUPiece + 1] - aUBounds[aUPiece]);
+
+          BRepGProp_Gauss::Inertia aLocalInertia;
+          for (size_t j = 0; j < static_cast<size_t>(aNbUPoints); ++j)
+          {
+            const double u       = add(um, mult(ur, GaussSPV.At(j)));
+            const double aWeight = Dul * GaussSWV.At(j);
+
+            gp_Pnt aPoint;
+            gp_Vec aNormal;
+            theSurface.Normal(u, v, aPoint, aNormal);
+
+            computeSInertiaOfElementaryPart(aPoint, aNormal, theLocation, aWeight, aLocalInertia);
+          }
+
+          multAndRestoreInertia(ur, aLocalInertia);
+          addAndRestoreInertia(aLocalInertia, aCInertia);
+        }
       }
 
-      multAndRestoreInertia(ur, aLocalInertia);
-      addAndRestoreInertia(aLocalInertia, aCInertia);
+      multAndRestoreInertia(lr, aCInertia);
+      addAndRestoreInertia(aCInertia, anInertia);
     }
-
-    multAndRestoreInertia(lr, aCInertia);
-    addAndRestoreInertia(aCInertia, anInertia);
   }
 
   convert(anInertia, theOutGravityCenter, theOutInertia, theOutMass);
@@ -1325,9 +1375,10 @@ void BRepGProp_Gauss::Compute(BRepGProp_Face&   theSurface,
 
   double _u2 = u2; // OCC104
 
-  // On a B-spline of several spans the integrals are taken span by span: along the boundary
-  // between its own knots and its crossings of the knots in V, and across, from u1 to the
-  // boundary, between the knots in U. Any other face is one piece, as it always was.
+  // The integrals are taken span by span: along a boundary edge between the knots of its
+  // p-curve, when a B-spline, and its crossings of the surface's knots in V; across, from u1
+  // to the boundary, between the surface's knots in U. Any other face or edge is one piece,
+  // as it always was.
   std::vector<double>      aUKnots, aVKnots, aLBreaks, aLBounds, aUBounds;
   const bool               isBySpans = knotsOfBSplineFace(theSurface, aUKnots, aVKnots);
   BRepGProp_Gauss::Inertia anInertia;
@@ -1349,15 +1400,8 @@ void BRepGProp_Gauss::Compute(BRepGProp_Face&   theSurface,
 
     const double l1 = theSurface.FirstParameter();
     const double l2 = theSurface.LastParameter();
-    if (isBySpans)
-    {
-      breaksOfBoundary(theSurface, l1, l2, aVKnots, aLBreaks);
-      piecesBetween(l1, l2, aLBreaks, aLBounds);
-    }
-    else
-    {
-      aLBounds.assign({l1, l2});
-    }
+    breaksOfBoundary(theSurface, theDomain.Value(), l1, l2, aVKnots, aLBreaks);
+    piecesBetween(l1, l2, aLBreaks, aLBounds);
     const int aNbLPoints = orderOfPiece(aNbGaussgp_Pnts, aLBounds.size() - 1);
     const int aNbUPoints =
       isBySpans ? orderOfPiece(aNbGaussgp_Pnts, std::max<size_t>(1, aUKnots.size() - 1))
