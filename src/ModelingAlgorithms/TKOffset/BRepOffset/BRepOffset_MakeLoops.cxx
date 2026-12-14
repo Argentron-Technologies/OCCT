@@ -34,6 +34,50 @@
 
 #include <cstdio>
 
+namespace
+{
+//! Whether theVertex has a point on the curve, the curve on surface or the surface of theRep.
+bool hasPointOn(const occ::handle<BRep_TVertex>&             theVertex,
+                const occ::handle<BRep_PointRepresentation>& theRep)
+{
+  for (const occ::handle<BRep_PointRepresentation>& aRep : theVertex->Points())
+  {
+    if ((theRep->IsPointOnCurve() && aRep->IsPointOnCurve(theRep->Curve(), theRep->Location()))
+        || (theRep->IsPointOnCurveOnSurface()
+            && aRep->IsPointOnCurveOnSurface(theRep->PCurve(),
+                                             theRep->Surface(),
+                                             theRep->Location()))
+        || (theRep->IsPointOnSurface()
+            && aRep->IsPointOnSurface(theRep->Surface(), theRep->Location())))
+    {
+      return true;
+    }
+  }
+  return false;
+}
+
+//! Gives theNew, which replaces theOld in the edges, the points of theOld on curves and
+//! surfaces. BRepAlgo_Loop takes vertices within its confusion distance as the same, so theOld
+//! may not be where theNew is: on a curve or surface theNew is already on, its own point is
+//! kept, not that of theOld.
+void replaceVertex(const occ::handle<BRep_TVertex>& theOld, const occ::handle<BRep_TVertex>& theNew)
+{
+  if (theOld->Tolerance() > theNew->Tolerance())
+  {
+    theNew->Tolerance(theOld->Tolerance());
+  }
+  NCollection_List<occ::handle<BRep_PointRepresentation>> aPoints;
+  for (const occ::handle<BRep_PointRepresentation>& aRep : theOld->Points())
+  {
+    if (!hasPointOn(theNew, aRep))
+    {
+      aPoints.Append(aRep);
+    }
+  }
+  theNew->ChangePoints().Append(aPoints);
+}
+} // namespace
+
 BRepOffset_MakeLoops::BRepOffset_MakeLoops() = default;
 
 //=================================================================================================
@@ -163,11 +207,7 @@ void BRepOffset_MakeLoops::Build(const NCollection_List<TopoDS_Shape>& LF,
             NewV.Orientation(V.Orientation());
             occ::handle<BRep_TVertex>& TV    = *((occ::handle<BRep_TVertex>*)&V.TShape());
             occ::handle<BRep_TVertex>& NewTV = *((occ::handle<BRep_TVertex>*)&NewV.TShape());
-            if (TV->Tolerance() > NewTV->Tolerance())
-            {
-              NewTV->Tolerance(TV->Tolerance());
-            }
-            NewTV->ChangePoints().Append(TV->ChangePoints());
+            replaceVertex(TV, NewTV);
             AsDes->Replace(V, NewV);
             BB.Remove(E, V);
             BB.Add(E, NewV);
@@ -435,11 +475,7 @@ void BRepOffset_MakeLoops::BuildOnContext(const NCollection_List<TopoDS_Shape>& 
             NewV.Orientation(V.Orientation());
             occ::handle<BRep_TVertex>& TV    = *((occ::handle<BRep_TVertex>*)&V.TShape());
             occ::handle<BRep_TVertex>& NewTV = *((occ::handle<BRep_TVertex>*)&NewV.TShape());
-            if (TV->Tolerance() > NewTV->Tolerance())
-            {
-              NewTV->Tolerance(TV->Tolerance());
-            }
-            NewTV->ChangePoints().Append(TV->ChangePoints());
+            replaceVertex(TV, NewTV);
             AsDes->Replace(V, NewV);
             BB.Remove(E, V);
             BB.Add(E, NewV);
@@ -645,11 +681,7 @@ void BRepOffset_MakeLoops::BuildFaces(const NCollection_List<TopoDS_Shape>& LF,
             NewV.Orientation(V.Orientation());
             occ::handle<BRep_TVertex>& TV    = *((occ::handle<BRep_TVertex>*)&V.TShape());
             occ::handle<BRep_TVertex>& NewTV = *((occ::handle<BRep_TVertex>*)&NewV.TShape());
-            if (TV->Tolerance() > NewTV->Tolerance())
-            {
-              NewTV->Tolerance(TV->Tolerance());
-            }
-            NewTV->ChangePoints().Append(TV->ChangePoints());
+            replaceVertex(TV, NewTV);
             AsDes->Replace(V, NewV);
             BB.Remove(E, V);
             BB.Add(E, NewV);

@@ -1097,3 +1097,56 @@ TEST(BRepOffset_MakeOffsetTest, CollapsedCircularWireOffsetIsNotDone)
   ASSERT_NO_THROW(isDone = IsCircularWireOffsetDone(2.0, -1.0));
   EXPECT_FALSE(isDone);
 }
+
+// The rounds are 0.001 thinner than the wall: their offsets end 0.001 from the corners of the
+// walls, close enough for the corner vertices to replace them. The shell is valid and exact,
+// with sharp inner corners.
+TEST(BRepOffset_MakeOffsetTest, ThickSolid_RoundsJustThinnerThanWall_Intersection)
+{
+  const double             a = 40.0, b = 30.0, c = 20.0, t = 2.5, r = 2.499, aTol = 1.0e-4;
+  BRepPrimAPI_MakeBox      aBox(gp_Pnt(-0.5 * a, -0.5 * b, 0.0), a, b, c);
+  BRepFilletAPI_MakeFillet aFillet(aBox.Shape());
+  NCollection_IndexedMap<TopoDS_Shape, TopTools_ShapeMapHasher> anEdges;
+  TopExp::MapShapes(aBox.Shape(), TopAbs_EDGE, anEdges);
+  for (const TopoDS_Shape& anEdge : anEdges)
+  {
+    if (std::abs(BRepAdaptor_Curve(TopoDS::Edge(anEdge)).Line().Direction().Z()) > 0.5)
+    {
+      aFillet.Add(r, TopoDS::Edge(anEdge));
+    }
+  }
+  aFillet.Build();
+  ASSERT_TRUE(aFillet.IsDone());
+  TopoDS_Face aTop;
+  for (TopExp_Explorer anExp(aFillet.Shape(), TopAbs_FACE); anExp.More(); anExp.Next())
+  {
+    const BRepAdaptor_Surface aSurface(TopoDS::Face(anExp.Current()));
+    if (aSurface.GetType() == GeomAbs_Plane
+        && std::abs(aSurface.Plane().Axis().Direction().Z()) > 0.5
+        && std::abs(aSurface.Plane().Location().Z() - c) < Precision::Confusion())
+    {
+      aTop = TopoDS::Face(anExp.Current());
+    }
+  }
+  ASSERT_FALSE(aTop.IsNull());
+  NCollection_List<TopoDS_Shape> aRemoved;
+  aRemoved.Append(aTop);
+
+  BRepOffsetAPI_MakeThickSolid aMaker;
+  aMaker.MakeThickSolidByJoin(aFillet.Shape(),
+                              aRemoved,
+                              -t,
+                              aTol,
+                              BRepOffset_Skin,
+                              true,
+                              false,
+                              GeomAbs_Intersection,
+                              true);
+  ASSERT_TRUE(aMaker.IsDone());
+  EXPECT_TRUE(BRepCheck_Analyzer(aMaker.Shape()).IsValid());
+  const double anExact =
+    (a * b - (4.0 - M_PI) * r * r) * c - (a - 2.0 * t) * (b - 2.0 * t) * (c - t);
+  GProp_GProps aProps;
+  BRepGProp::VolumeProperties(aMaker.Shape(), aProps);
+  EXPECT_NEAR(aProps.Mass(), anExact, 1.0e-9 * anExact);
+}
