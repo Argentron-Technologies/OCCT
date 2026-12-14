@@ -27,6 +27,7 @@
 #include <BRepPrimAPI_MakeBox.hxx>
 #include <BRepPrimAPI_MakeCylinder.hxx>
 #include <BRepPrimAPI_MakePrism.hxx>
+#include <BRepPrimAPI_MakeSphere.hxx>
 #include <ElCLib.hxx>
 #include <Geom_BezierCurve.hxx>
 #include <Geom_ConicalSurface.hxx>
@@ -928,5 +929,36 @@ TEST(ShapeUpgrade_UnifySameDomainTest, AxialCylinderPatchesSharePeriodicChart)
         EXPECT_EQ(aSeamCount, aSpan == 2.0 * M_PI ? 1 : 0);
       }
     }
+  }
+}
+
+// The common of two equal spheres, a lens bounded by the circle they cross at, cut in two
+// arcs by the split seam of one: merged into one closed edge, its p-curves started at the
+// far end of its 3D curve. The edge then took a tolerance of the circle's diameter and was
+// taken for degenerated, the whole sphere coming back invalid.
+TEST(ShapeUpgrade_UnifySameDomainTest, LensOfTwoSpheres_CircleOfTwoArcsMerged)
+{
+  const double aRadius = 10.0;
+  for (const double aDist : {2.0, 10.0, 19.0})
+  {
+    SCOPED_TRACE(::testing::Message() << "distance " << aDist);
+    BRepPrimAPI_MakeSphere aSphere1(aRadius);
+    BRepPrimAPI_MakeSphere aSphere2(gp_Pnt(aDist, 0.0, 0.0), aRadius);
+    BRepAlgoAPI_Common     aCommon(aSphere1.Shape(), aSphere2.Shape());
+    ASSERT_TRUE(aCommon.IsDone());
+
+    ShapeUpgrade_UnifySameDomain aUnifier(aCommon.Shape(), true, true, true);
+    aUnifier.AllowInternalEdges(false);
+    aUnifier.Build();
+    const TopoDS_Shape& aResult = aUnifier.Shape();
+    ASSERT_FALSE(aResult.IsNull());
+    EXPECT_TRUE(BRepCheck_Analyzer(aResult).IsValid());
+    EXPECT_EQ(countSubShapes(aResult, TopAbs_FACE), 2);
+
+    const double anExact =
+      M_PI * (4.0 * aRadius + aDist) * (2.0 * aRadius - aDist) * (2.0 * aRadius - aDist) / 12.0;
+    GProp_GProps aProps;
+    BRepGProp::VolumeProperties(aResult, aProps, 1.0e-10);
+    EXPECT_NEAR(aProps.Mass(), anExact, 1.0e-8 * anExact);
   }
 }

@@ -1139,7 +1139,8 @@ void Geom2dConvert::ConcatG1(
         else
         {
           Geom2dConvert_CompCurveToBSplineCurve C(ArrayOfConcatenated->Value(i));
-          fusion = C.Add(Curve1, ArrayOfToler(j - 1)); // fusion de deux courbes adjacentes
+          // Appended, also where it closes the group: it starts where its first curve does.
+          fusion = C.Add(Curve1, ArrayOfToler(j - 1), true);
 
           if (!fusion)
           {
@@ -1449,8 +1450,9 @@ void Geom2dConvert::ConcatC1(
         }
         else
         {
+          // Appended, also where it closes the group: it starts where its first curve does.
           Geom2dConvert_CompCurveToBSplineCurve C(ArrayOfConcatenated->Value(i));
-          fusion = C.Add(Curve1, ArrayOfToler(j - 1)); // fusion de deux courbes adjacentes
+          fusion = C.Add(Curve1, ArrayOfToler(j - 1), true);
           if (!fusion)
           {
             throw Standard_ConstructionError("Geom2dConvert Concatenation Error");

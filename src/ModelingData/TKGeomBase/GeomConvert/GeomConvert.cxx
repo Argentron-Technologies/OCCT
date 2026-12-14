@@ -993,7 +993,8 @@ void GeomConvert::ConcatG1(
         else
         {
           GeomConvert_CompCurveToBSplineCurve C(ArrayOfConcatenated->Value(i));
-          fusion = C.Add(Curve1, ArrayOfToler(j - 1)); // merge of two consecutive curves
+          // Appended, also where it closes the group: it starts where its first curve does.
+          fusion = C.Add(Curve1, ArrayOfToler(j - 1), true);
           if (!fusion)
           {
             throw Standard_ConstructionError("GeomConvert Concatenation Error");
