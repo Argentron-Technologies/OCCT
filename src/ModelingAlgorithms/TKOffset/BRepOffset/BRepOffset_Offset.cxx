@@ -565,8 +565,36 @@ static bool extendRevolutionToAxis(const occ::handle<Geom_Surface>& theOffsetSur
   const gp_Pnt aRef = theOffsetSurf->Value(aU, aV);
   for (const double aSign : {1.0, -1.0})
   {
-    const occ::handle<Geom_OffsetCurve> anOffsetMeridian =
-      new Geom_OffsetCurve(anExtended, aSign * anOffsetSurf->Offset(), gp_Dir(aNormal));
+    // The offset of a circle or a line in its plane is a circle or a line, with the
+    // same parameters: it is built as such, an offset curve being less exchangeable.
+    const double            aDistance = aSign * anOffsetSurf->Offset();
+    occ::handle<Geom_Curve> anOffsetMeridian;
+    if (const occ::handle<Geom_Circle> aCircle = occ::down_cast<Geom_Circle>(aMeridian))
+    {
+      // The offset curve lies on the side of the tangent crossed with aNormal: outside
+      // the circle if its axis is along aNormal.
+      const double aSide =
+        gp_Vec(aCircle->Axis().Direction()).Dot(gp_Vec(gp_Dir(aNormal))) > 0.0 ? 1.0 : -1.0;
+      const double aRadius = aCircle->Radius() + aSide * aDistance;
+      if (aRadius <= Precision::Confusion())
+      {
+        continue;
+      }
+      gp_Circ anOffsetCirc = aCircle->Circ();
+      anOffsetCirc.SetRadius(aRadius);
+      anOffsetMeridian = new Geom_TrimmedCurve(new Geom_Circle(anOffsetCirc), aFirst, aLast);
+    }
+    else if (const occ::handle<Geom_Line> aLine = occ::down_cast<Geom_Line>(aMeridian))
+    {
+      const gp_Vec aShift =
+        gp_Vec(aLine->Lin().Direction()).Crossed(gp_Vec(gp_Dir(aNormal))) * aDistance;
+      anOffsetMeridian =
+        new Geom_TrimmedCurve(new Geom_Line(aLine->Lin().Translated(aShift)), aFirst, aLast);
+    }
+    else
+    {
+      anOffsetMeridian = new Geom_OffsetCurve(anExtended, aDistance, gp_Dir(aNormal));
+    }
     const occ::handle<Geom_SurfaceOfRevolution> aNewSurf =
       new Geom_SurfaceOfRevolution(anOffsetMeridian, anAxis);
     if (aNewSurf->Value(aU, aV).Distance(aRef) > Precision::Confusion())
