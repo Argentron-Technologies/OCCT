@@ -32,6 +32,7 @@
 #include <BRepPrimAPI_MakeCylinder.hxx>
 #include <BRepPrimAPI_MakeSphere.hxx>
 #include <BRepCheck_Analyzer.hxx>
+#include <BRepFilletAPI_MakeFillet.hxx>
 #include <BRep_Tool.hxx>
 #include <BRepAdaptor_Curve.hxx>
 #include <BRepAdaptor_Surface.hxx>
@@ -434,7 +435,7 @@ static TopoDS_Wire MakePolygonalWire(const gp_Pnt& theCenter,
   {
     double anAngle = 2.0 * M_PI * i / theNbSides;
     gp_Pnt aPnt    = theCenter.Translated(gp_Vec(aXDir) * theRadius * cos(anAngle)
-                                       + gp_Vec(aYDir) * theRadius * sin(anAngle));
+                                          + gp_Vec(aYDir) * theRadius * sin(anAngle));
     aPolygon.Add(aPnt);
   }
 
@@ -1434,5 +1435,66 @@ TEST(BRepOffset_MakeOffsetTest, EllipticOffset_UsesRequestedSide)
         EXPECT_NEAR(aProperties.Mass(), anExpectedLength, 0.001);
       }
     }
+  }
+}
+
+// A box with only its top edges filleted: the fillets meet at the corners along mitres,
+// the intersections of cylinders of equal radii with crossing axes, and so do their
+// offsets. Their sections are two crossing ellipses, of which only one branch bounds the
+// offsets; the top face, meeting the fillets only tangentially, shares their edges.
+TEST(BRepOffset_MakeOffsetTest, Offset_MitredFilletsOfBoxTop)
+{
+  const double             aRadius = 6.0;
+  BRepPrimAPI_MakeBox      aBox(gp_Pnt(-30.0, -20.0, 0.0), 60.0, 40.0, 30.0);
+  BRepFilletAPI_MakeFillet aFillet(aBox.Shape());
+  for (TopExp_Explorer anExp(aBox.Shape(), TopAbs_EDGE); anExp.More(); anExp.Next())
+  {
+    const BRepAdaptor_Curve aCurve(TopoDS::Edge(anExp.Current()));
+    if (aCurve.Line().Direction().IsNormal(gp::DZ(), Precision::Angular())
+        && std::abs(aCurve.Value(aCurve.FirstParameter()).Z() - 30.0) < Precision::Confusion())
+    {
+      aFillet.Add(aRadius, TopoDS::Edge(anExp.Current()));
+    }
+  }
+  aFillet.Build();
+  ASSERT_TRUE(aFillet.IsDone());
+
+  // The fillet removes an area of (1 - pi/4) r^2 along the line of its centroid, at
+  // 0.2234 r from the edge, shortened by as much at each mitre.
+  const auto aVolume = [](const double theA, const double theB, const double theC, double theR) {
+    const double anArea     = (1.0 - M_PI / 4.0) * theR * theR;
+    const double aCentroid  = theR * (5.0 / 6.0 - M_PI / 4.0) / (1.0 - M_PI / 4.0);
+    const double aPerimeter = 2.0 * (theA + theB) - 8.0 * aCentroid;
+    return theA * theB * theC - anArea * aPerimeter;
+  };
+  for (const double anOffset : {-2.0, 2.0})
+  {
+    SCOPED_TRACE(::testing::Message() << "offset " << anOffset);
+    BRepOffset_MakeOffset anOffsetMaker;
+    anOffsetMaker.Initialize(aFillet.Shape(),
+                             anOffset,
+                             1.0e-4,
+                             BRepOffset_Skin,
+                             false,
+                             false,
+                             GeomAbs_Intersection);
+    anOffsetMaker.MakeOffsetShape();
+    ASSERT_TRUE(anOffsetMaker.IsDone());
+    const TopoDS_Shape& aResult = anOffsetMaker.Shape();
+    ASSERT_FALSE(aResult.IsNull());
+    EXPECT_TRUE(BRepCheck_Analyzer(aResult).IsValid());
+    int aNbShells = 0;
+    for (TopExp_Explorer anExp(aResult, TopAbs_SHELL); anExp.More(); anExp.Next())
+    {
+      ++aNbShells;
+    }
+    EXPECT_EQ(aNbShells, 1);
+    const double anExpected = aVolume(60.0 + 2.0 * anOffset,
+                                      40.0 + 2.0 * anOffset,
+                                      30.0 + 2.0 * anOffset,
+                                      aRadius + anOffset);
+    GProp_GProps aProps;
+    BRepGProp::VolumeProperties(aResult, aProps);
+    EXPECT_NEAR(std::abs(aProps.Mass()), anExpected, 1.0e-5 * anExpected);
   }
 }
