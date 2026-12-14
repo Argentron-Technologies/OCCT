@@ -18,6 +18,7 @@
 #include <BRep_Builder.hxx>
 #include <BRep_Tool.hxx>
 #include <BRepLib.hxx>
+#include <BRepLib_MakeFace.hxx>
 #include <BRepTopAdaptor_TopolTool.hxx>
 #include <GC_MakeCircle.hxx>
 #include <Geom2d_Circle.hxx>
@@ -3870,6 +3871,10 @@ void ShapeUpgrade_UnifySameDomain::IntUnifyFaces(
       NCollection_Map<TopoDS_Shape, TopTools_ShapeMapHasher> UsedEdges;
       bool                                                   isWireBuildingFailed = false;
 
+      // No edge bounds the faces, the seams between them included: they cover the whole of a
+      // surface closed both ways (a torus), and are merged into its natural face.
+      const bool isWholeClosedSurface = edges.IsEmpty() && Uperiod != 0. && Vperiod != 0.;
+
       double FaceUmin = RealLast();
       double FaceVmin = RealLast();
       for (int ii = 1; ii <= edges.Length(); ii++)
@@ -4297,7 +4302,20 @@ void ShapeUpgrade_UnifySameDomain::IntUnifyFaces(
         TopLoc_Location           aLoc;
         occ::handle<Geom_Surface> aSurf = BRep_Tool::Surface(RefFace, aLoc);
         TopoDS_Face               aResult;
-        BB.MakeFace(aResult, aSurf, aLoc, 0.);
+        if (isWholeClosedSurface && NewWires.IsEmpty())
+        {
+          BRepLib_MakeFace aNaturalFace(aSurf, Precision::Confusion());
+          if (!aNaturalFace.IsDone())
+          {
+            continue;
+          }
+          aResult = TopoDS::Face(aNaturalFace.Face().Located(aLoc));
+          aResult.Orientation(TopAbs_FORWARD);
+        }
+        else
+        {
+          BB.MakeFace(aResult, aSurf, aLoc, 0.);
+        }
         for (int ii = 1; ii <= NewWires.Length(); ii++)
         {
           BB.Add(aResult, NewWires(ii));
