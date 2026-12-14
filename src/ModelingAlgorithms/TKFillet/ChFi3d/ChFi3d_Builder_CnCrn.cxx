@@ -3428,7 +3428,8 @@ void ChFi3d_Builder::PerformMoreThreeCorner(const int Jndex, const int nconges)
 
   // call of approx
 
-  if (PSurf.IsDone())
+  // A done plate can have no surface: when its boundary curves do not project.
+  if (PSurf.IsDone() && !PSurf.Surface().IsNull())
   {
     int                            nbcarreau = 9;
     int                            degmax    = 8;

@@ -686,7 +686,8 @@ void BRepFill_Filling::Build()
   }
 
   myBuilder->Perform();
-  if (myBuilder->IsDone())
+  // A done plate can have no surface: when its boundary curves do not project.
+  if (myBuilder->IsDone() && !myBuilder->Surface().IsNull())
   {
     myIsDone = true;
   }

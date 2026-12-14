@@ -18,6 +18,7 @@
 #include <BRepBuilderAPI_MakeEdge.hxx>
 #include <Geom_BezierCurve.hxx>
 #include <Geom_Plane.hxx>
+#include <Geom_RectangularTrimmedSurface.hxx>
 #include <Message_ProgressIndicator.hxx>
 #include <Message_ProgressScope.hxx>
 #include <NCollection_Array1.hxx>
@@ -284,4 +285,29 @@ TEST(GeomPlate_BuildPlateSurface, CurveDiagnosticsResetForPointOnlyReuse)
   EXPECT_DOUBLE_EQ(aBuilder.G0Error(), 0.0);
   EXPECT_DOUBLE_EQ(aBuilder.G1Error(), 0.0);
   EXPECT_DOUBLE_EQ(aBuilder.G2Error(), 0.0);
+}
+
+// The given initial surface is a small piece of plane far from the curves: they do not
+// project on it, and there is no other initial surface. No surface is built.
+TEST(GeomPlate_BuildPlateSurface, Perform_CurvesNotOnGivenSurface_NoSurface)
+{
+  GeomPlate_BuildPlateSurface   aBuilder(3, 15, 2);
+  const occ::handle<Geom_Plane> aPlane =
+    new Geom_Plane(gp_Pln(gp_Pnt(0., 0., 0.), gp_Dir(0., 0., 1.)));
+  aBuilder.LoadInitSurface(new Geom_RectangularTrimmedSurface(aPlane, 0., 1., 0., 1.));
+  addCurveConstraint(
+    aBuilder,
+    createBezierEdge(gp_Pnt(10., 10., 0.), gp_Pnt(11., 10., 1.), gp_Pnt(12., 10., 0.)));
+  addCurveConstraint(
+    aBuilder,
+    createBezierEdge(gp_Pnt(12., 10., 0.), gp_Pnt(12., 11., 1.), gp_Pnt(12., 12., 0.)));
+  addCurveConstraint(
+    aBuilder,
+    createBezierEdge(gp_Pnt(12., 12., 0.), gp_Pnt(11., 12., 1.), gp_Pnt(10., 12., 0.)));
+  addCurveConstraint(
+    aBuilder,
+    createBezierEdge(gp_Pnt(10., 12., 0.), gp_Pnt(10., 11., 1.), gp_Pnt(10., 10., 0.)));
+
+  aBuilder.Perform();
+  EXPECT_TRUE(aBuilder.Surface().IsNull());
 }
