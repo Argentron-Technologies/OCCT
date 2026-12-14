@@ -534,28 +534,38 @@ void GeomPlate_BuildPlateSurface::Perform(const Message_ProgressRange& theProgre
   }
   if (!Ok)
   {
-    GeomPlate_MakeApprox App(myGeomPlateSurface, myTol3d, 1, 3, 15 * myTol3d, -1, GeomAbs_C0, 1.3);
-    mySurfInit = App.Surface();
-
-    mySurfInit->Bounds(u1, v1, u2, v2);
-    GeomAdaptor_Surface Surf(mySurfInit);
-    myTolU = Surf.UResolution(myTol3d);
-    myTolV = Surf.VResolution(myTol3d);
-    myProj.Initialize(Surf, u1, v1, u2, v2, myTolU, myTolV);
-
-    Ok = true;
-    for (int i = 1; i <= NTLinCont; i++)
+    // The curves are projected again on the other initial surfaces that exist: the plate
+    // surface built for the initial surface, then the plane. With none, there is no surface.
+    if (!myGeomPlateSurface.IsNull())
     {
-      occ::handle<Geom2d_Curve> Curve2d = ProjectCurve(myLinCont->Value(i)->Curve3d());
-      if (Curve2d.IsNull())
+      GeomPlate_MakeApprox
+        App(myGeomPlateSurface, myTol3d, 1, 3, 15 * myTol3d, -1, GeomAbs_C0, 1.3);
+      mySurfInit = App.Surface();
+
+      mySurfInit->Bounds(u1, v1, u2, v2);
+      GeomAdaptor_Surface Surf(mySurfInit);
+      myTolU = Surf.UResolution(myTol3d);
+      myTolV = Surf.VResolution(myTol3d);
+      myProj.Initialize(Surf, u1, v1, u2, v2, myTolU, myTolV);
+
+      Ok = true;
+      for (int i = 1; i <= NTLinCont; i++)
       {
-        Ok = false;
-        break;
+        occ::handle<Geom2d_Curve> Curve2d = ProjectCurve(myLinCont->Value(i)->Curve3d());
+        if (Curve2d.IsNull())
+        {
+          Ok = false;
+          break;
+        }
+        myLinCont->ChangeValue(i)->SetCurve2dOnSurf(Curve2d);
       }
-      myLinCont->ChangeValue(i)->SetCurve2dOnSurf(Curve2d);
     }
     if (!Ok)
     {
+      if (myPlanarSurfInit.IsNull())
+      {
+        return;
+      }
       mySurfInit = myPlanarSurfInit;
 
       mySurfInit->Bounds(u1, v1, u2, v2);

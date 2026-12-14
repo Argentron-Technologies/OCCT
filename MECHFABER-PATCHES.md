@@ -48,6 +48,12 @@ B-spline faces across their knots: errors up to 0.86% (non-uniformly scaled cyli
 | Modeling Data - Concatenation of curves closing each other keeps their order | `UnifySameDomain` turned the common of two equal spheres into an invalid whole sphere |
 | Modeling Algorithms - UnifySameDomain: faces covering a whole torus | `UnifySameDomain` left a torus face with no wires; STEP wrote nothing |
 
+## Fillets (TKFillet, TKGeomAlgo, TKBool), ported from an `IR` fix
+
+| Commit subject | Why |
+|---|---|
+| Modeling Algorithms - Plate surface with curves that do not project: no surface, no crash | A one-edge fillet ending in a corner whose plate curves do not project on any initial surface crashed the process (access violation in `GeomPlate_MakeApprox`); it now fails as not done. Same guard in `BRepFill_Filling`. The fillet itself still is not built there. |
+
 Known OCCT bugs not fixed here yet:
 - Thick solid, Intersection join, a round whose offset radius is about 1e-3 (fillet r = 2.499,
   wall 2.5, top open): returns an INVALID shell. The Arc join (the default) is exact.

@@ -3502,7 +3502,8 @@ void ChFi3d_Builder::PerformMoreThreeCorner(const int Jndex, const int nconges)
 #ifdef OCCT_DEBUG
   ChFi3d_InitChron(ch); // init performances for approxplate
 #endif
-  if (PSurf.IsDone())
+  // A done plate can have no surface: when its boundary curves do not project.
+  if (PSurf.IsDone() && !PSurf.Surface().IsNull())
   {
     int                            nbcarreau = 9;
     int                            degmax    = 8;
