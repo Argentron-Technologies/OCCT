@@ -758,6 +758,12 @@ void BRepOffset_Offset::Init(
   }
 
   occ::handle<Geom_Surface> TheSurf = BRepOffset::Surface(S, myOffset, myStatus);
+  if (TheSurf.IsNull())
+  {
+    // Collapsed to its axis (BRepOffset_Degenerated): there is no face to build, and the
+    // offset joins its neighbours where they meet.
+    return;
+  }
 
   // processing offsets of faces with possible degenerated edges
   bool   UminDegen = false;
