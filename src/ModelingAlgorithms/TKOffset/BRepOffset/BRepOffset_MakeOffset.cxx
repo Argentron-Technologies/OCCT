@@ -37,6 +37,9 @@
 #include <BRepPrimAPI_MakePrism.hxx>
 #include <gp_Pnt2d.hxx>
 #include <BRepAlgoAPI_Cut.hxx>
+#include <BRepAlgoAPI_Common.hxx>
+#include <BRepBndLib.hxx>
+#include <Bnd_Box.hxx>
 #include <BRep_PointRepresentation.hxx>
 #include <NCollection_List.hxx>
 #include <BRep_TEdge.hxx>
@@ -1496,13 +1499,186 @@ static TopoDS_Shape thickSolidWithUnmovedFaces(
   return aResult;
 }
 
+//=======================================================================
+// function : slabInFrontOf
+// purpose  : Returns the box with its back on the plane of the planar face
+//           <theFace>, of outward normal <theNormal>, containing all of the
+//           box <theBox> in front of that plane.
+//=======================================================================
+static TopoDS_Shape slabInFrontOf(const TopoDS_Face& theFace,
+                                  const gp_Dir&      theNormal,
+                                  const Bnd_Box&     theBox)
+{
+  const gp_Pln aPlane(BRepAdaptor_Surface(theFace, false).Plane().Location(), theNormal);
+  double       aXMin, aYMin, aZMin, aXMax, aYMax, aZMax;
+  theBox.Get(aXMin, aYMin, aZMin, aXMax, aYMax, aZMax);
+  double aUMin = RealLast(), aUMax = RealFirst(), aVMin = RealLast(), aVMax = RealFirst();
+  for (int i = 0; i < 8; ++i)
+  {
+    const gp_Pnt aCorner((i & 1) ? aXMax : aXMin, (i & 2) ? aYMax : aYMin, (i & 4) ? aZMax : aZMin);
+    double       aU, aV;
+    ElSLib::Parameters(aPlane, aCorner, aU, aV);
+    aUMin = std::min(aUMin, aU);
+    aUMax = std::max(aUMax, aU);
+    aVMin = std::min(aVMin, aV);
+    aVMax = std::max(aVMax, aV);
+  }
+  const double     aSize = std::sqrt(theBox.SquareExtent());
+  BRepLib_MakeFace aBack(aPlane, aUMin - aSize, aUMax + aSize, aVMin - aSize, aVMax + aSize);
+  if (!aBack.IsDone())
+  {
+    return TopoDS_Shape();
+  }
+  BRepPrimAPI_MakePrism aSlab(aBack.Face(), gp_Vec(theNormal) * (2.0 * aSize));
+  return aSlab.IsDone() ? aSlab.Shape() : TopoDS_Shape();
+}
+
+//=======================================================================
+// function : thickSolidClippedAtOpening
+// purpose  : A thick solid outwards is the offset of the solid less the
+//           solid (J.R. Rossignac, A.A.G. Requicha, Offsetting operations
+//           in solid modelling, CAGD 3(2), 1986). A removed face opens it:
+//           the offset is clipped where it crosses the plane of that face.
+//           That is exact where each removed face is planar, meets no other
+//           removed face, meets each neighbour either square or tangentially
+//           with the neighbour turning away behind it (isSweptBackExact), and
+//           the solid lies behind its plane, touching it only. The path is
+//           chosen beforehand: returns a null shape if these do not hold or
+//           the result is not one valid solid.
+//=======================================================================
+static TopoDS_Shape thickSolidClippedAtOpening(
+  const TopoDS_Shape&                                                  theShape,
+  const NCollection_IndexedMap<TopoDS_Shape, TopTools_ShapeMapHasher>& theRemoved,
+  const double                                                         theOffset,
+  const double                                                         theTol,
+  const BRepOffset_Mode                                                theMode,
+  const bool                                                           theInter,
+  const bool                                                           theSelfInter,
+  const GeomAbs_JoinType                                               theJoin,
+  const bool                                                           theRemoveIntEdges,
+  BRepOffset_Error&                                                    theError)
+{
+  theError      = BRepOffset_UnknownError;
+  int aNbSolids = 0;
+  for (TopExp_Explorer anExp(theShape, TopAbs_SOLID); anExp.More(); anExp.Next())
+  {
+    ++aNbSolids;
+  }
+  if (aNbSolids != 1 || !isSweptBackExact(theShape, theRemoved))
+  {
+    return TopoDS_Shape();
+  }
+
+  BRepOffset_MakeOffset anOffsetMaker;
+  anOffsetMaker.Initialize(theShape,
+                           theOffset,
+                           theTol,
+                           theMode,
+                           theInter,
+                           theSelfInter,
+                           theJoin,
+                           false,
+                           theRemoveIntEdges);
+  anOffsetMaker.MakeOffsetShape();
+  if (!anOffsetMaker.IsDone() || anOffsetMaker.Shape().IsNull())
+  {
+    if (anOffsetMaker.Error() != BRepOffset_NoError)
+    {
+      theError = anOffsetMaker.Error();
+    }
+    return TopoDS_Shape();
+  }
+  const TopoDS_Shape anOffsetSolid = singleSolidOf(anOffsetMaker.Shape());
+  if (anOffsetSolid.IsNull())
+  {
+    return TopoDS_Shape();
+  }
+
+  Bnd_Box aBox;
+  BRepBndLib::Add(anOffsetSolid, aBox);
+  NCollection_List<TopoDS_Shape> aTools;
+  aTools.Append(theShape);
+  for (int i = 1; i <= theRemoved.Extent(); ++i)
+  {
+    const TopoDS_Face& aRemoved = TopoDS::Face(theRemoved(i));
+    gp_Dir             aNormal;
+    outwardNormalOfPlane(theShape, aRemoved, aNormal);
+    const TopoDS_Shape aSlab = slabInFrontOf(aRemoved, aNormal, aBox);
+    if (aSlab.IsNull())
+    {
+      return TopoDS_Shape();
+    }
+    // The solid must lie behind the plane of the removed face, touching it only.
+    BRepAlgoAPI_Common aCommon(theShape, aSlab);
+    if (!aCommon.IsDone() || aCommon.HasErrors())
+    {
+      return TopoDS_Shape();
+    }
+    if (TopExp_Explorer(aCommon.Shape(), TopAbs_SOLID).More())
+    {
+      return TopoDS_Shape();
+    }
+    aTools.Append(aSlab);
+  }
+
+  NCollection_List<TopoDS_Shape> anArguments;
+  anArguments.Append(anOffsetSolid);
+  BRepAlgoAPI_Cut aCut;
+  aCut.SetArguments(anArguments);
+  aCut.SetTools(aTools);
+  aCut.Build();
+  if (!aCut.IsDone() || aCut.HasErrors())
+  {
+    return TopoDS_Shape();
+  }
+  TopoDS_Shape aResult;
+  for (TopExp_Explorer anExp(aCut.Shape(), TopAbs_SOLID); anExp.More(); anExp.Next())
+  {
+    if (!aResult.IsNull())
+    {
+      return TopoDS_Shape();
+    }
+    aResult = anExp.Current();
+  }
+  if (aResult.IsNull() || !BRepCheck_Analyzer(aResult).IsValid())
+  {
+    return TopoDS_Shape();
+  }
+  theError = BRepOffset_NoError;
+  return aResult;
+}
+
 //=================================================================================================
 
 void BRepOffset_MakeOffset::MakeThickSolid(const Message_ProgressRange& theRange)
 {
   // A removed face tangent to a kept face cannot bound the offset of that face: the
   // thick solid is then the solid and its offset combined, the removed faces unmoved.
-  // Inwards only: outwards, the offset with unmoved faces is not reliable yet.
+  // Outwards, it is the offset clipped at the planes of the removed faces where that is
+  // exact, and it is not done otherwise: the offset of the faces up to the removed ones
+  // does not reach their planes.
+  if (!myThickening && myOffset > 0.0 && !myOriginalFaces.IsEmpty()
+      && hasTangentRemovedFace(myShape, myOriginalFaces))
+  {
+    myDone        = false;
+    myOffsetShape = myFaceOffset.IsEmpty() ? thickSolidClippedAtOpening(myShape,
+                                                                        myOriginalFaces,
+                                                                        myOffset,
+                                                                        myTol,
+                                                                        myMode,
+                                                                        myInter,
+                                                                        mySelfInter,
+                                                                        myJoin,
+                                                                        myRemoveIntEdges,
+                                                                        myError)
+                                           : TopoDS_Shape();
+    if (myOffsetShape.IsNull() && myError == BRepOffset_NoError)
+    {
+      myError = BRepOffset_UnknownError;
+    }
+    myDone = !myOffsetShape.IsNull();
+    return;
+  }
   if (!myThickening && myOffset < 0.0 && !myOriginalFaces.IsEmpty()
       && hasTangentRemovedFace(myShape, myOriginalFaces)
       && isJoinedByIntersection(myShape, myOffset, myTol, myJoin))

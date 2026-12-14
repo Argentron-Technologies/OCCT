@@ -36,6 +36,7 @@
 #include <BRep_Tool.hxx>
 #include <BRepAdaptor_Curve.hxx>
 #include <BRepAdaptor_Surface.hxx>
+#include <BRepAlgoAPI_Common.hxx>
 #include <BRepAlgoAPI_Fuse.hxx>
 #include <BRepGProp.hxx>
 #include <GProp_GProps.hxx>
@@ -51,6 +52,7 @@
 #include <gp_Circ.hxx>
 #include <gp_Elips.hxx>
 #include <gp_Pnt.hxx>
+#include <gp_XYZ.hxx>
 #include <gp_Pln.hxx>
 #include <NCollection_Array1.hxx>
 #include <NCollection_Array2.hxx>
@@ -1698,5 +1700,144 @@ TEST(BRepOffset_MakeOffsetTest, ThickSolid_OpeningTangentToRounds)
       BRepGProp::VolumeProperties(aThick.Shape(), aProps);
       EXPECT_NEAR(aProps.Mass(), aCase.Expected, 1.e-5 * aCase.Expected);
     }
+  }
+}
+
+//=================================================================================================
+// A box 60 x 40 x 30 with some edges rounded at radius 6, thickened outwards by 2 with its side
+// x = 30 removed, where the rounds meet the side tangentially. The offsets of the rounds pass
+// beyond the plane of the side: the thick solid is the offset clipped at that plane, less the
+// solid. A removed face that is not planar cannot bound it so: the thick solid is not done.
+
+TEST(BRepOffset_MakeOffsetTest, ThickSolid_OutwardsOpeningTangentToRounds)
+{
+  const auto aRoundArea = [](const double theR) { return (1.0 - M_PI / 4.0) * theR * theR; };
+  // The part of a round of radius 8 beyond 6 from its axis: the integral of sqrt(64 - t^2)
+  // for t from 6 to 8.
+  const double aRoundBeyond6 = 16.0 * M_PI - 3.0 * std::sqrt(28.0) - 32.0 * std::asin(0.75);
+
+  enum class Rounds
+  {
+    Vertical,  // the vertical edges
+    TopOfSide, // the top edge of the side
+    Top        // the four top edges, meeting at mitres
+  };
+
+  // The box from <theCorner> of size <theSize>, its edges <theRounds> rounded at <theR>.
+  const auto aRoundedBox =
+    [](const gp_Pnt& theCorner, const gp_XYZ& theSize, const Rounds theRounds, const double theR) {
+      BRepPrimAPI_MakeBox      aBox(theCorner, theSize.X(), theSize.Y(), theSize.Z());
+      BRepFilletAPI_MakeFillet aFillet(aBox.Shape());
+      const double             aTopZ  = theCorner.Z() + theSize.Z() - 1.e-7;
+      const double             aSideX = theCorner.X() + theSize.X() - 1.e-7;
+      for (TopExp_Explorer anExp(aBox.Shape(), TopAbs_EDGE); anExp.More(); anExp.Next())
+      {
+        const BRepAdaptor_Curve aCurve(TopoDS::Edge(anExp.Current()));
+        const gp_Pnt            aP1        = aCurve.Value(aCurve.FirstParameter());
+        const gp_Pnt            aP2        = aCurve.Value(aCurve.LastParameter());
+        const bool              isVertical = aCurve.Line().Direction().IsParallel(gp::DZ(), 1.e-9);
+        const bool              isTop      = !isVertical && aP1.Z() > aTopZ && aP2.Z() > aTopZ;
+        const bool              isSide     = aP1.X() > aSideX && aP2.X() > aSideX;
+        if ((theRounds == Rounds::Vertical && isVertical)
+            || (theRounds == Rounds::TopOfSide && isTop && isSide)
+            || (theRounds == Rounds::Top && isTop))
+        {
+          aFillet.Add(theR, TopoDS::Edge(anExp.Current()));
+        }
+      }
+      aFillet.Build();
+      return aFillet.IsDone() ? aFillet.Shape() : TopoDS_Shape();
+    };
+
+  struct Case
+  {
+    const char* Name;
+    Rounds      Edges;
+    double      Expected; // 0 to take it from the offset rounded and clipped by Booleans
+  };
+
+  // Vertical rounds: the offset is 64 x 44 x 34 with its vertical edges rounded at radius 8,
+  // less its part beyond x = 30, 2 x 28 between the rounds and two parts of rounds.
+  const double aVertical =
+    (64.0 * 44.0 - 4.0 * aRoundArea(8.0) - 2.0 * 28.0 - 2.0 * aRoundBeyond6) * 34.0
+    - (60.0 * 40.0 - 4.0 * aRoundArea(6.0)) * 30.0;
+  // The top edge of the side rounded: the offset is 64 x 44 x 34 with that edge rounded at
+  // radius 8, less its part beyond x = 30, 2 x 26 below the round and a part of the round.
+  const double aTopOfSide = (64.0 * 34.0 - aRoundArea(8.0) - 2.0 * 26.0 - aRoundBeyond6) * 44.0
+                            - (60.0 * 30.0 - aRoundArea(6.0)) * 40.0;
+  // The four top edges rounded: the offset is the box 64 x 44 x 34 with its top edges rounded
+  // at radius 8, built by fillets and cut at x = 30.
+  const Case aCases[] = {{"vertical rounds", Rounds::Vertical, aVertical},
+                         {"round on the top of the side", Rounds::TopOfSide, aTopOfSide},
+                         {"rounds on the top, mitred", Rounds::Top, 0.0}};
+
+  for (const Case& aCase : aCases)
+  {
+    SCOPED_TRACE(aCase.Name);
+    const TopoDS_Shape aShape =
+      aRoundedBox(gp_Pnt(-30.0, -20.0, 0.0), gp_XYZ(60.0, 40.0, 30.0), aCase.Edges, 6.0);
+    ASSERT_FALSE(aShape.IsNull());
+
+    double anExpected = aCase.Expected;
+    if (anExpected == 0.0)
+    {
+      const TopoDS_Shape anOffset =
+        aRoundedBox(gp_Pnt(-32.0, -22.0, -2.0), gp_XYZ(64.0, 44.0, 34.0), aCase.Edges, 8.0);
+      ASSERT_FALSE(anOffset.IsNull());
+      BRepPrimAPI_MakeBox aBehind(gp_Pnt(-40.0, -30.0, -10.0), 70.0, 60.0, 50.0);
+      BRepAlgoAPI_Common  aClipped(anOffset, aBehind.Shape());
+      ASSERT_TRUE(aClipped.IsDone());
+      GProp_GProps anOffsetProps, aSolidProps;
+      BRepGProp::VolumeProperties(aClipped.Shape(), anOffsetProps);
+      BRepGProp::VolumeProperties(aShape, aSolidProps);
+      anExpected = anOffsetProps.Mass() - aSolidProps.Mass();
+    }
+
+    NCollection_List<TopoDS_Shape> aSide, aRound;
+    for (TopExp_Explorer anExp(aShape, TopAbs_FACE); anExp.More(); anExp.Next())
+    {
+      GProp_GProps aProps;
+      BRepGProp::SurfaceProperties(anExp.Current(), aProps);
+      if (std::abs(aProps.CentreOfMass().X() - 30.0) < 1.e-7)
+      {
+        aSide.Append(anExp.Current());
+      }
+      else if (aRound.IsEmpty()
+               && BRepAdaptor_Surface(TopoDS::Face(anExp.Current())).GetType() != GeomAbs_Plane)
+      {
+        aRound.Append(anExp.Current());
+      }
+    }
+    ASSERT_EQ(aSide.Extent(), 1);
+    ASSERT_EQ(aRound.Extent(), 1);
+
+    BRepOffsetAPI_MakeThickSolid aThick;
+    aThick.MakeThickSolidByJoin(aShape,
+                                aSide,
+                                2.0,
+                                1.e-4,
+                                BRepOffset_Skin,
+                                true,
+                                false,
+                                GeomAbs_Intersection);
+    aThick.Build();
+    ASSERT_TRUE(aThick.IsDone());
+    EXPECT_TRUE(BRepCheck_Analyzer(aThick.Shape()).IsValid());
+    GProp_GProps aProps;
+    BRepGProp::VolumeProperties(aThick.Shape(), aProps);
+    EXPECT_NEAR(aProps.Mass(), anExpected, 1.e-6 * anExpected);
+
+    // A round removed: its plane does not bound the offsets of its neighbours.
+    BRepOffsetAPI_MakeThickSolid aThickByRound;
+    aThickByRound.MakeThickSolidByJoin(aShape,
+                                       aRound,
+                                       2.0,
+                                       1.e-4,
+                                       BRepOffset_Skin,
+                                       true,
+                                       false,
+                                       GeomAbs_Intersection);
+    aThickByRound.Build();
+    EXPECT_FALSE(aThickByRound.IsDone());
   }
 }
