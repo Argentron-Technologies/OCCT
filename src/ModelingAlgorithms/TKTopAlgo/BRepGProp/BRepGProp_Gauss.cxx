@@ -1149,18 +1149,18 @@ static bool knotsOfBSplineFace(const BRepGProp_Face& theSurface,
   theUKnots.clear();
   theVKnots.clear();
   const BRepAdaptor_Surface aSurface(theSurface.GetFace(), false);
-  const int                 aNbU = aSurface.NbUIntervals(GeomAbs_C2);
-  const int                 aNbV = aSurface.NbVIntervals(GeomAbs_C2);
+  const int                 aNbU = aSurface.NbUIntervals(GeomAbs_CN);
+  const int                 aNbV = aSurface.NbVIntervals(GeomAbs_CN);
   if (aNbU > 1)
   {
     NCollection_Array1<double> anIntervals(1, aNbU + 1);
-    aSurface.UIntervals(anIntervals, GeomAbs_C2);
+    aSurface.UIntervals(anIntervals, GeomAbs_CN);
     theUKnots.assign(anIntervals.begin(), anIntervals.end());
   }
   if (aNbV > 1)
   {
     NCollection_Array1<double> anIntervals(1, aNbV + 1);
-    aSurface.VIntervals(anIntervals, GeomAbs_C2);
+    aSurface.VIntervals(anIntervals, GeomAbs_CN);
     theVKnots.assign(anIntervals.begin(), anIntervals.end());
   }
   return !theUKnots.empty() || !theVKnots.empty();
@@ -1287,11 +1287,11 @@ static void breaksOfBoundary(const BRepGProp_Face&      theSurface,
   if (!aPCurve.IsNull())
   {
     const Geom2dAdaptor_Curve anAdaptor(aPCurve, aFirst, aLast);
-    const int                 aNb = anAdaptor.NbIntervals(GeomAbs_C2);
+    const int                 aNb = anAdaptor.NbIntervals(GeomAbs_CN);
     if (aNb > 1)
     {
       NCollection_Array1<double> anIntervals(1, aNb + 1);
-      anAdaptor.Intervals(anIntervals, GeomAbs_C2);
+      anAdaptor.Intervals(anIntervals, GeomAbs_CN);
       const bool isReversed = theEdge.Orientation() == TopAbs_REVERSED;
       for (const double aBreak : anIntervals)
       {
@@ -1327,9 +1327,7 @@ void BRepGProp_Gauss::Compute(BRepGProp_Face&   theSurface,
   // Taken span by span as the volume is (see there).
   std::vector<double> aUKnots, aVKnots, aLBreaks, aLBounds, aUBounds;
   const bool          isBySpans = knotsOfBSplineFace(theSurface, aUKnots, aVKnots);
-  const int aNbUPoints = isBySpans
-                           ? orderOfPiece(NbGaussgp_Pnts, std::max<size_t>(1, aUKnots.size() - 1))
-                           : NbGaussgp_Pnts;
+  const int aNbUPoints = orderOfPiece(NbGaussgp_Pnts, aUKnots.empty() ? 1 : aUKnots.size() - 1);
 
   // Number of Gauss points for the integration on the face
   math_Vector GaussSPV(1, aNbUPoints);
@@ -1461,9 +1459,7 @@ void BRepGProp_Gauss::Compute(BRepGProp_Face&   theSurface,
     breaksOfBoundary(theSurface, theDomain.Value(), l1, l2, aVKnots, aLBreaks);
     piecesBetween(l1, l2, aLBreaks, aLBounds);
     const int aNbLPoints = orderOfPiece(aNbGaussgp_Pnts, aLBounds.size() - 1);
-    const int aNbUPoints =
-      isBySpans ? orderOfPiece(aNbGaussgp_Pnts, std::max<size_t>(1, aUKnots.size() - 1))
-                : aNbGaussgp_Pnts;
+    const int aNbUPoints = orderOfPiece(aNbGaussgp_Pnts, aUKnots.empty() ? 1 : aUKnots.size() - 1);
 
     math_Vector GaussP(1, aNbLPoints);
     math_Vector GaussW(1, aNbLPoints);
