@@ -27,6 +27,8 @@
 #include <BRepPrimAPI_MakeBox.hxx>
 #include <BRepPrimAPI_MakeCylinder.hxx>
 #include <BRepPrimAPI_MakePrism.hxx>
+#include <BRepPrimAPI_MakeTorus.hxx>
+#include <BRepAlgoAPI_Cut.hxx>
 #include <ElCLib.hxx>
 #include <Geom_BezierCurve.hxx>
 #include <Geom_ConicalSurface.hxx>
@@ -929,4 +931,33 @@ TEST(ShapeUpgrade_UnifySameDomainTest, AxialCylinderPatchesSharePeriodicChart)
       }
     }
   }
+}
+
+// A torus cut by a cylinder touching its inner equator is split there in two faces, which
+// cover the whole torus between them: no edge bounds them, and merged they came back as a
+// face with no wire, which STEP does not write. It is the torus' natural face, with its seams.
+TEST(ShapeUpgrade_UnifySameDomainTest, WholeTorusOfTwoFaces_HasItsSeams)
+{
+  const double             aMajor = 20.0, aMinor = 5.0;
+  BRepPrimAPI_MakeTorus    aTorus(aMajor, aMinor);
+  BRepPrimAPI_MakeCylinder aCylinder(gp_Ax2(gp_Pnt(0.0, 0.0, -10.0), gp::DZ()),
+                                     aMajor - aMinor,
+                                     20.0);
+  BRepAlgoAPI_Cut          aCut(aTorus.Shape(), aCylinder.Shape());
+  ASSERT_TRUE(aCut.IsDone());
+  ASSERT_EQ(countSubShapes(aCut.Shape(), TopAbs_FACE), 2);
+
+  ShapeUpgrade_UnifySameDomain aUnifier(aCut.Shape(), true, true, true);
+  aUnifier.Build();
+  const TopoDS_Shape& aResult = aUnifier.Shape();
+  ASSERT_FALSE(aResult.IsNull());
+  EXPECT_TRUE(BRepCheck_Analyzer(aResult).IsValid());
+  EXPECT_EQ(countSubShapes(aResult, TopAbs_FACE), 1);
+  EXPECT_EQ(countSubShapes(aResult, TopAbs_WIRE), 1);
+  EXPECT_EQ(countSubShapes(aResult, TopAbs_EDGE), 2);
+
+  const double anExact = 2.0 * M_PI * M_PI * aMajor * aMinor * aMinor;
+  GProp_GProps aProps;
+  BRepGProp::VolumeProperties(aResult, aProps, 1.0e-10);
+  EXPECT_NEAR(aProps.Mass(), anExact, 1.0e-9 * anExact);
 }
