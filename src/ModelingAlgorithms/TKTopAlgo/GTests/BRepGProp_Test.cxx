@@ -724,6 +724,54 @@ TEST(BRepGPropTest, Properties_BoundaryRationalBSplineOfManySpans)
   EXPECT_NEAR(aVolume.Mass(), M_PI * R * R * H, 1.0e-6 * M_PI * R * R * H);
 }
 
+// A tube smooth around (a periodic cubic of 8 spans, one interval of continuity C2) and
+// broken along (of degree 2 with a knot of continuity C0), as a sweep along a path of
+// several spans is: the integrals around are not cut, and keep the full rule. The area and
+// volume of its face by the default rule are those by the adaptive one.
+TEST(BRepGPropTest, Properties_SmoothAroundBrokenAlong)
+{
+  const int                  aNbU = 8, aNbV = 5;
+  const double               aScale[aNbV] = {1.0, 1.2, 0.9, 1.1, 1.0};
+  NCollection_Array2<gp_Pnt> aPoles(1, aNbU, 1, aNbV);
+  for (int i = 1; i <= aNbU; ++i)
+  {
+    const double anAngle = 2.0 * M_PI * (i - 1) / aNbU;
+    const double aRadius = 10.0 + 2.0 * (i % 2);
+    for (int j = 1; j <= aNbV; ++j)
+    {
+      aPoles(i, j) = gp_Pnt(aRadius * aScale[j - 1] * std::cos(anAngle),
+                            aRadius * aScale[j - 1] * std::sin(anAngle),
+                            2.5 * (j - 1));
+    }
+  }
+  NCollection_Array1<double> aUKnots(1, aNbU + 1);
+  NCollection_Array1<int>    aUMults(1, aNbU + 1);
+  for (int k = 1; k <= aNbU + 1; ++k)
+  {
+    aUKnots(k) = k - 1;
+    aUMults(k) = 1;
+  }
+  NCollection_Array1<double> aVKnots(1, 3);
+  NCollection_Array1<int>    aVMults(1, 3);
+  aVKnots(1) = 0.0;
+  aVKnots(2) = 1.0;
+  aVKnots(3) = 2.0;
+  aVMults(1) = 3;
+  aVMults(2) = 2;
+  aVMults(3) = 3;
+  const occ::handle<Geom_BSplineSurface> aSurface =
+    new Geom_BSplineSurface(aPoles, aUKnots, aVKnots, aUMults, aVMults, 3, 2, true, false);
+  const TopoDS_Face aFace = BRepBuilderAPI_MakeFace(aSurface, Precision::Confusion()).Face();
+
+  GProp_GProps anArea, anAreaAdaptive, aVolume, aVolumeAdaptive;
+  BRepGProp::SurfaceProperties(aFace, anArea);
+  BRepGProp::SurfaceProperties(aFace, anAreaAdaptive, 1.0e-10);
+  BRepGProp::VolumeProperties(aFace, aVolume);
+  BRepGProp::VolumeProperties(aFace, aVolumeAdaptive, 1.0e-10);
+  EXPECT_NEAR(anArea.Mass(), anAreaAdaptive.Mass(), 1.0e-8 * std::abs(anAreaAdaptive.Mass()));
+  EXPECT_NEAR(aVolume.Mass(), aVolumeAdaptive.Mass(), 1.0e-8 * std::abs(aVolumeAdaptive.Mass()));
+}
+
 // A torus as a rational B-spline of 15 spans around its axis and 4 around its tube, its
 // one face closed both ways: the volume by the default rule is 2 pi^2 R r^2, as it is
 // by the adaptive one.
