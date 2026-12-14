@@ -176,6 +176,91 @@ const occ::handle<GeomAdaptor_Surface>& ShapeAnalysis_Surface::Adaptor3d()
   return myAdSur;
 }
 
+//=======================================================================
+// function : meridianAxisCrossings
+// purpose  : Finds up to two parameters strictly inside [theVFirst, theVLast]
+//           where the meridian of <theRevol> crosses its axis, and the
+//           distances from the axis there. Returns their number.
+//=======================================================================
+static int meridianAxisCrossings(const occ::handle<Geom_SurfaceOfRevolution>& theRevol,
+                                 const double                                 theVFirst,
+                                 const double                                 theVLast,
+                                 double                                       theParams[2],
+                                 double                                       theGaps[2])
+{
+  if (Precision::IsInfinite(theVFirst) || Precision::IsInfinite(theVLast)
+      || theVLast - theVFirst <= Precision::PConfusion())
+  {
+    return 0;
+  }
+  const occ::handle<Geom_Curve>& aMeridian = theRevol->BasisCurve();
+  const gp_Ax1                   anAxis    = theRevol->Axis();
+  const gp_XYZ                   anOrigin  = anAxis.Location().XYZ();
+  const gp_XYZ                   aDir      = anAxis.Direction().XYZ();
+  const auto                     aRadial   = [&](const double theV) {
+    const gp_XYZ aVec = aMeridian->Value(theV).XYZ() - anOrigin;
+    return aVec - aDir * (aVec * aDir);
+  };
+
+  // The side of the axis: towards the sample of the meridian farthest from it.
+  constexpr int aNbSamples = 64;
+  const double  aStep      = (theVLast - theVFirst) / aNbSamples;
+  gp_XYZ        aSide;
+  double        aMaxRadius = 0.0;
+  for (int i = 0; i <= aNbSamples; ++i)
+  {
+    const gp_XYZ aRad = aRadial(theVFirst + i * aStep);
+    if (aRad.Modulus() > aMaxRadius)
+    {
+      aMaxRadius = aRad.Modulus();
+      aSide      = aRad;
+    }
+  }
+  if (aMaxRadius <= Precision::Confusion())
+  {
+    return 0;
+  }
+  aSide /= aMaxRadius;
+
+  // Changes of side, away from the ends of the range.
+  int    aNb    = 0;
+  double aPrevV = theVFirst;
+  double aPrevD = aRadial(aPrevV) * aSide;
+  for (int i = 1; i <= aNbSamples && aNb < 2; ++i)
+  {
+    const double aV = i == aNbSamples ? theVLast : theVFirst + i * aStep;
+    const double aD = aRadial(aV) * aSide;
+    if (aPrevD * aD < 0.0)
+    {
+      double aLow = aPrevV, aHigh = aV, aLowD = aPrevD;
+      while (aHigh - aLow > Precision::PConfusion() * 1.e-3)
+      {
+        const double aMid  = 0.5 * (aLow + aHigh);
+        const double aMidD = aRadial(aMid) * aSide;
+        if (aLowD * aMidD <= 0.0)
+        {
+          aHigh = aMid;
+        }
+        else
+        {
+          aLow  = aMid;
+          aLowD = aMidD;
+        }
+      }
+      const double aRoot = 0.5 * (aLow + aHigh);
+      if (aRoot - theVFirst > Precision::PConfusion() && theVLast - aRoot > Precision::PConfusion())
+      {
+        theParams[aNb] = aRoot;
+        theGaps[aNb]   = aRadial(aRoot).Modulus();
+        ++aNb;
+      }
+    }
+    aPrevV = aV;
+    aPrevD = aD;
+  }
+  return aNb;
+}
+
 //=================================================================================================
 
 void ShapeAnalysis_Surface::ComputeSingularities()
@@ -289,6 +374,28 @@ void ShapeAnalysis_Surface::ComputeSingularities()
                           std::max(myP3d[3].Distance(Corner2), myP3d[3].Distance(Corner4)));
 
     myNbDeg = 4;
+
+    // The meridian of a surface of revolution may cross the axis inside its range, as a
+    // whole circle of centre off the axis: the surface is singular along the V isolines
+    // through the crossings. They are recorded in place of the meridians at the U bounds,
+    // never degenerated.
+    if (const occ::handle<Geom_SurfaceOfRevolution> aRevol =
+          occ::down_cast<Geom_SurfaceOfRevolution>(mySurf))
+    {
+      double    aCrossings[2];
+      double    aGaps[2];
+      const int aNbCrossings = meridianAxisCrossings(aRevol, sv1, sv2, aCrossings, aGaps);
+      for (int i = 0; i < aNbCrossings; ++i)
+      {
+        myPreci[i] = aGaps[i];
+        myP3d[i]   = myAdSur->Value(su1, aCrossings[i]);
+        myFirstP2d[i].SetCoord(su1, aCrossings[i]);
+        myLastP2d[i].SetCoord(su2, aCrossings[i]);
+        myFirstPar[i] = su1;
+        myLastPar[i]  = su2;
+        myUIsoDeg[i]  = false;
+      }
+    }
   }
   SortSingularities();
 }
