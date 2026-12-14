@@ -23,6 +23,8 @@
 #include <gp_Ax2.hxx>
 #include <gp_Dir.hxx>
 #include <gp_Pnt.hxx>
+#include <NCollection_Array1.hxx>
+#include <NCollection_HArray1.hxx>
 #include <Precision.hxx>
 
 #include <gtest/gtest.h>
@@ -75,4 +77,25 @@ TEST(GeomConvertTest, PlaneToBSplineSurface)
   const gp_Pnt anExpectedPnt(5.0, 5.0, 0.0);
 
   EXPECT_NEAR(aPnt.Distance(anExpectedPnt), 0.0, Precision::Confusion());
+}
+
+// Two halves of a circle, the second closing the first: concatenated in their order, the
+// result starts where the first does, as by ConcatC1.
+TEST(GeomConvertTest, ConcatG1OfArcsClosingThemStartsWhereTheFirstDoes)
+{
+  const occ::handle<Geom_Circle>                     aCircle = new Geom_Circle(gp::XOY(), 1.0);
+  NCollection_Array1<occ::handle<Geom_BSplineCurve>> aCurves(0, 1);
+  aCurves(0) = GeomConvert::CurveToBSplineCurve(new Geom_TrimmedCurve(aCircle, 0.0, M_PI));
+  aCurves(1) = GeomConvert::CurveToBSplineCurve(new Geom_TrimmedCurve(aCircle, M_PI, 2.0 * M_PI));
+  NCollection_Array1<double> aTolerances(0, 0);
+  aTolerances(0) = Precision::Confusion();
+  occ::handle<NCollection_HArray1<occ::handle<Geom_BSplineCurve>>> aConcatenated;
+  bool                                                             isClosed = false;
+  GeomConvert::ConcatG1(aCurves, aTolerances, aConcatenated, isClosed, Precision::Confusion());
+  ASSERT_FALSE(aConcatenated.IsNull());
+  ASSERT_EQ(aConcatenated->Length(), 1);
+  const occ::handle<Geom_BSplineCurve>& aResult = aConcatenated->First();
+  EXPECT_LT(aResult->StartPoint().Distance(gp_Pnt(1.0, 0.0, 0.0)), Precision::Confusion());
+  const double aMid = 0.25 * (3.0 * aResult->FirstParameter() + aResult->LastParameter());
+  EXPECT_GT(aResult->Value(aMid).Y(), 0.5);
 }

@@ -15,8 +15,12 @@
 #include <Geom2d_BSplineCurve.hxx>
 #include <Geom2d_Circle.hxx>
 #include <Geom2d_TrimmedCurve.hxx>
+#include <Geom2dConvert.hxx>
 #include <Geom2dConvert_CompCurveToBSplineCurve.hxx>
+#include <NCollection_Array1.hxx>
+#include <NCollection_HArray1.hxx>
 #include <Precision.hxx>
+#include <gp.hxx>
 #include <Standard_Handle.hxx>
 #include <gp_Pnt2d.hxx>
 
@@ -55,4 +59,51 @@ TEST(Geom2dConvert_CompCurveToBSplineCurveTest, OCC30747_ClosedContourFromCircle
   ASSERT_FALSE(aBSpline.IsNull());
   EXPECT_TRUE(aBSpline->IsClosed())
     << "Assembled BSpline curve from closed circle arcs must be closed";
+}
+
+// Two halves of a circle, the second closing the first: concatenated in their order, the
+// result starts where the first does (it started where the second does, which put the
+// p-curve of a closed edge, merged from two, at the far end of its 3D curve).
+TEST(Geom2dConvertTest, ConcatOfArcsClosingThemStartsWhereTheFirstDoes)
+{
+  const occ::handle<Geom2d_Circle> aCircle = new Geom2d_Circle(gp::OX2d(), 1.0);
+  const auto                       anArc   = [&](const double theFirst, const double theLast) {
+    return Geom2dConvert::CurveToBSplineCurve(new Geom2d_TrimmedCurve(aCircle, theFirst, theLast));
+  };
+  for (const bool isG1 : {false, true})
+  {
+    SCOPED_TRACE(isG1 ? "ConcatG1" : "ConcatC1");
+    NCollection_Array1<occ::handle<Geom2d_BSplineCurve>> aCurves(0, 1);
+    aCurves(0) = anArc(0.0, M_PI);
+    aCurves(1) = anArc(M_PI, 2.0 * M_PI);
+    NCollection_Array1<double> aTolerances(0, 0);
+    aTolerances(0) = Precision::Confusion();
+    occ::handle<NCollection_HArray1<occ::handle<Geom2d_BSplineCurve>>> aConcatenated;
+    occ::handle<NCollection_HArray1<int>>                              anIndices;
+    bool                                                               isClosed = false;
+    if (isG1)
+    {
+      Geom2dConvert::ConcatG1(aCurves,
+                              aTolerances,
+                              aConcatenated,
+                              isClosed,
+                              Precision::Confusion());
+    }
+    else
+    {
+      Geom2dConvert::ConcatC1(aCurves,
+                              aTolerances,
+                              anIndices,
+                              aConcatenated,
+                              isClosed,
+                              Precision::Confusion());
+    }
+    ASSERT_FALSE(aConcatenated.IsNull());
+    ASSERT_EQ(aConcatenated->Length(), 1);
+    const occ::handle<Geom2d_BSplineCurve>& aResult = aConcatenated->First();
+    EXPECT_LT(aResult->StartPoint().Distance(gp_Pnt2d(1.0, 0.0)), Precision::Confusion());
+    // The upper half first.
+    const double aMid = 0.25 * (3.0 * aResult->FirstParameter() + aResult->LastParameter());
+    EXPECT_GT(aResult->Value(aMid).Y(), 0.5);
+  }
 }
