@@ -684,6 +684,14 @@ void BRepOffset_MakeOffset::Clear()
   myDone = false;
   myGenerated.Clear();
   myResMap.Clear();
+  // What the previous run learned of its shape must not carry into the next one: the
+  // analysis keeps the types of the edges and the offsets of the faces it saw, and the
+  // planar faces replace faces of the shape they were made for.
+  myAnalyse.Clear();
+  myFacePlanfaceMap.Clear();
+  myWalls.Clear();
+  myBadShape.Nullify();
+  myError = BRepOffset_NoError;
 }
 
 //=================================================================================================
