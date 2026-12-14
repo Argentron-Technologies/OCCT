@@ -24,6 +24,7 @@
 #include <BRep_Builder.hxx>
 #include <BRep_Tool.hxx>
 #include <BRepClass3d_SolidClassifier.hxx>
+#include <BRepClass3d_SolidExplorer.hxx>
 #include <gp_Pnt.hxx>
 #include <Message_Msg.hxx>
 #include <Message_ProgressScope.hxx>
@@ -228,6 +229,23 @@ static void CollectSolids(
           if (pointstatus == TopAbs_ON)
           {
             numon++;
+          }
+        }
+
+        // A shell may touch the other at its vertices, as a sphere inscribed in a box does
+        // at its poles: then a point within one of its faces tells.
+        for (TopExp_Explorer aExpFace(aShell2, TopAbs_FACE);
+             aExpFace.More() && pointstatus == TopAbs_ON;
+             aExpFace.Next())
+        {
+          gp_Pnt aPf;
+          if (BRepClass3d_SolidExplorer::FindAPointInTheFace(TopoDS::Face(aExpFace.Current()), aPf))
+          {
+            bsc3d.Perform(aPf, Precision::Confusion());
+            if (bsc3d.State() == TopAbs_IN || bsc3d.State() == TopAbs_OUT)
+            {
+              pointstatus = bsc3d.State();
+            }
           }
         }
 
