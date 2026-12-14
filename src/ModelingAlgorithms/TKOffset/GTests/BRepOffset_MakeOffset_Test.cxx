@@ -1436,3 +1436,61 @@ TEST(BRepOffset_MakeOffsetTest, EllipticOffset_UsesRequestedSide)
     }
   }
 }
+
+//=================================================================================================
+// An offset algorithm used again must give what a new one gives: nothing of its last run, such
+// as the types of the edges it analysed, may carry into the next.
+
+TEST(BRepOffset_MakeOffsetTest, ReusedAlgorithmForgetsItsLastRun)
+{
+  // Two boxes side by side: the top, bottom, front and back are each two faces on one plane,
+  // meeting at tangent edges at x = 20.
+  const TopoDS_Shape aLeft  = BRepPrimAPI_MakeBox(gp_Pnt(0, 0, 0), gp_Pnt(20, 10, 10)).Shape();
+  const TopoDS_Shape aRight = BRepPrimAPI_MakeBox(gp_Pnt(20, 0, 0), gp_Pnt(40, 10, 10)).Shape();
+  BRepAlgoAPI_Fuse   aFuse(aLeft, aRight);
+  ASSERT_TRUE(aFuse.IsDone());
+  const TopoDS_Shape aShape = aFuse.Shape();
+
+  // The left half of the top.
+  TopoDS_Face aLeftTop;
+  for (TopExp_Explorer anExp(aShape, TopAbs_FACE); anExp.More(); anExp.Next())
+  {
+    GProp_GProps aProps;
+    BRepGProp::SurfaceProperties(anExp.Current(), aProps);
+    if (std::abs(aProps.CentreOfMass().Z() - 10.0) < 1e-7 && aProps.CentreOfMass().X() < 20.0)
+    {
+      aLeftTop = TopoDS::Face(anExp.Current());
+    }
+  }
+  ASSERT_FALSE(aLeftTop.IsNull());
+
+  // Every face moved out by 1, the left half of the top by 2: the box 42 x 12 x 12 and the
+  // block 21 x 12 x 1 over its left part, the step between them standing on the tangent edge.
+  const double anExpected = 42.0 * 12.0 * 12.0 + 21.0 * 12.0 * 1.0;
+  auto         anOffsetBy = [&](BRepOffset_MakeOffset& theMaker, const bool theStepped) {
+    theMaker.Initialize(aShape, 1.0, 1.0e-7, BRepOffset_Skin, true, false, GeomAbs_Intersection);
+    if (theStepped)
+    {
+      theMaker.SetOffsetOnFace(aLeftTop, 2.0);
+    }
+    theMaker.MakeOffsetShape();
+  };
+
+  BRepOffset_MakeOffset aNew;
+  anOffsetBy(aNew, true);
+  ASSERT_TRUE(aNew.IsDone());
+  GProp_GProps aNewProps;
+  BRepGProp::VolumeProperties(aNew.Shape(), aNewProps);
+  EXPECT_NEAR(aNewProps.Mass(), anExpected, 1.0e-6 * anExpected);
+
+  // The same, by an algorithm that offset the shape evenly before.
+  BRepOffset_MakeOffset aReused;
+  anOffsetBy(aReused, false);
+  ASSERT_TRUE(aReused.IsDone());
+  anOffsetBy(aReused, true);
+  ASSERT_TRUE(aReused.IsDone());
+  EXPECT_TRUE(BRepCheck_Analyzer(aReused.Shape()).IsValid());
+  GProp_GProps aReusedProps;
+  BRepGProp::VolumeProperties(aReused.Shape(), aReusedProps);
+  EXPECT_NEAR(aReusedProps.Mass(), anExpected, 1.0e-6 * anExpected);
+}

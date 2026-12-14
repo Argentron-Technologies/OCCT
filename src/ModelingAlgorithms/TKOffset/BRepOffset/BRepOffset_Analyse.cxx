@@ -881,7 +881,8 @@ const NCollection_List<TopoDS_Shape>* BRepOffset_Analyse::Descendants(const Topo
 
 void BRepOffset_Analyse::Clear()
 {
-  myDone = false;
+  myDone   = false;
+  myOffset = 0.0;
   myShape.Nullify();
   myMapEdgeType.Clear();
   myAncestors.Clear();
