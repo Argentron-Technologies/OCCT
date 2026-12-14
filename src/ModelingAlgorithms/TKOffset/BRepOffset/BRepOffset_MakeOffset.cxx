@@ -20,6 +20,14 @@
 
 #include <Adaptor3d_CurveOnSurface.hxx>
 #include <BRep_Builder.hxx>
+#include <BRepOffset_Analyse.hxx>
+#include <TopLoc_Location.hxx>
+#include <ChFi3d.hxx>
+#include <BOPTools_AlgoTools3D.hxx>
+#include <BRepAdaptor_Surface.hxx>
+#include <BRepPrimAPI_MakePrism.hxx>
+#include <gp_Pnt2d.hxx>
+#include <BRepAlgoAPI_Cut.hxx>
 #include <BRep_PointRepresentation.hxx>
 #include <NCollection_List.hxx>
 #include <BRep_TEdge.hxx>
@@ -1088,10 +1096,433 @@ void BRepOffset_MakeOffset::MakeOffsetShape(const Message_ProgressRange& theRang
   myDone = true;
 }
 
+//=======================================================================
+// function : hasTangentRemovedFace
+// purpose  : Returns true if a face of <theRemoved> meets a kept face of
+//           <theShape>, on another surface, tangentially along an edge.
+//           A removed face bounds the offsets of its neighbours where they
+//           cross it; the offset of a neighbour tangent to it never does.
+//=======================================================================
+static bool hasTangentRemovedFace(
+  const TopoDS_Shape&                                                  theShape,
+  const NCollection_IndexedMap<TopoDS_Shape, TopTools_ShapeMapHasher>& theRemoved)
+{
+  NCollection_IndexedDataMap<TopoDS_Shape, NCollection_List<TopoDS_Shape>, TopTools_ShapeMapHasher>
+    anEdgeFaces;
+  TopExp::MapShapesAndUniqueAncestors(theShape, TopAbs_EDGE, TopAbs_FACE, anEdgeFaces);
+  for (int i = 1; i <= theRemoved.Extent(); ++i)
+  {
+    const TopoDS_Face& aRemoved = TopoDS::Face(theRemoved(i));
+    for (TopExp_Explorer anExp(aRemoved, TopAbs_EDGE); anExp.More(); anExp.Next())
+    {
+      const TopoDS_Edge&                    anEdge = TopoDS::Edge(anExp.Current());
+      const NCollection_List<TopoDS_Shape>* aFaces = anEdgeFaces.Seek(anEdge);
+      if (aFaces == nullptr || aFaces->Extent() != 2 || BRep_Tool::Degenerated(anEdge))
+      {
+        continue;
+      }
+      const TopoDS_Face& aNeighbour =
+        TopoDS::Face(aFaces->First().IsSame(aRemoved) ? aFaces->Last() : aFaces->First());
+      if (aNeighbour.IsSame(aRemoved) || theRemoved.Contains(aNeighbour))
+      {
+        continue;
+      }
+      // Two parts of one surface are no neighbours across an edge of it.
+      TopLoc_Location aLoc1, aLoc2;
+      if (BRep_Tool::Surface(aRemoved, aLoc1) == BRep_Tool::Surface(aNeighbour, aLoc2)
+          && aLoc1 == aLoc2)
+      {
+        continue;
+      }
+      if (ChFi3d::IsTangentFaces(anEdge, aRemoved, aNeighbour))
+      {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
+//=======================================================================
+// function : isJoinedByIntersection
+// purpose  : Returns true if the offset of <theShape> by <theOffset> joins
+//           its faces by intersection only: for the join by intersection,
+//           or for the join by arcs where no edge is to be rounded, that is
+//           no convex edge outwards and no concave edge inwards.
+//=======================================================================
+static bool isJoinedByIntersection(const TopoDS_Shape&    theShape,
+                                   const double           theOffset,
+                                   const double           theTol,
+                                   const GeomAbs_JoinType theJoin)
+{
+  if (theJoin == GeomAbs_Intersection)
+  {
+    return true;
+  }
+  if (theJoin != GeomAbs_Arc)
+  {
+    return false;
+  }
+  const double aTolAngleCoeff =
+    std::min(theTol / (std::abs(theOffset * 0.5) + Precision::Confusion()), 1.0);
+  BRepOffset_Analyse anAnalyse(theShape, 4 * std::asin(aTolAngleCoeff));
+  for (TopExp_Explorer anExp(theShape, TopAbs_FACE); anExp.More(); anExp.Next())
+  {
+    NCollection_List<TopoDS_Shape> aRounded;
+    anAnalyse.Edges(TopoDS::Face(anExp.Current()),
+                    theOffset < 0.0 ? ChFiDS_Concave : ChFiDS_Convex,
+                    aRounded);
+    if (!aRounded.IsEmpty())
+    {
+      return false;
+    }
+  }
+  return true;
+}
+
+//=======================================================================
+// function : outwardNormalOfPlane
+// purpose  : Returns the normal of the planar face <theFace> of <theShape>
+//           pointing out of the solid, false if the face is not planar.
+//=======================================================================
+static bool outwardNormalOfPlane(const TopoDS_Shape& theShape,
+                                 const TopoDS_Face&  theFace,
+                                 gp_Dir&             theNormal)
+{
+  BRepAdaptor_Surface aSurf(theFace, false);
+  if (aSurf.GetType() != GeomAbs_Plane)
+  {
+    return false;
+  }
+  // The face as the shape uses it: its orientation turns the normal out of the solid.
+  TopAbs_Orientation anOri = theFace.Orientation();
+  for (TopExp_Explorer anExp(theShape, TopAbs_FACE); anExp.More(); anExp.Next())
+  {
+    if (anExp.Current().IsSame(theFace))
+    {
+      anOri = anExp.Current().Orientation();
+      break;
+    }
+  }
+  theNormal = aSurf.Plane().Axis().Direction();
+  if (anOri == TopAbs_REVERSED)
+  {
+    theNormal.Reverse();
+  }
+  return true;
+}
+
+//=======================================================================
+// function : isSweptBackExact
+// purpose  : Returns true if the offset inwards of <theShape> with the faces
+//           of <theRemoved> unmoved is exactly its offset with every face
+//           moved and, through each removed face, the prism of its offset
+//           swept back to it. So it is where each removed face is planar,
+//           meets no other removed face, and meets each neighbour either
+//           square, the offset of the neighbour then running along the prism,
+//           or tangentially with the neighbour turning away behind it, the
+//           offset of the neighbour then ending on the edge of the prism.
+//           A neighbour tangent to it on its front side, as the round at
+//           the floor of a pocket, has an offset crossing the removed face,
+//           and one at another angle an offset leaning off the prism.
+//=======================================================================
+static bool isSweptBackExact(
+  const TopoDS_Shape&                                                  theShape,
+  const NCollection_IndexedMap<TopoDS_Shape, TopTools_ShapeMapHasher>& theRemoved)
+{
+  NCollection_IndexedDataMap<TopoDS_Shape, NCollection_List<TopoDS_Shape>, TopTools_ShapeMapHasher>
+    anEdgeFaces;
+  TopExp::MapShapesAndUniqueAncestors(theShape, TopAbs_EDGE, TopAbs_FACE, anEdgeFaces);
+  constexpr int    aNbSamples = 5;
+  constexpr double aSinTol    = 1.e-6;
+  for (int i = 1; i <= theRemoved.Extent(); ++i)
+  {
+    const TopoDS_Face& aRemoved = TopoDS::Face(theRemoved(i));
+    gp_Dir             aNormal;
+    if (!outwardNormalOfPlane(theShape, aRemoved, aNormal))
+    {
+      return false;
+    }
+    for (TopExp_Explorer anExp(aRemoved, TopAbs_EDGE); anExp.More(); anExp.Next())
+    {
+      const TopoDS_Edge& anEdge = TopoDS::Edge(anExp.Current());
+      if (BRep_Tool::Degenerated(anEdge))
+      {
+        continue;
+      }
+      const NCollection_List<TopoDS_Shape>* aFaces = anEdgeFaces.Seek(anEdge);
+      if (aFaces == nullptr || aFaces->Extent() != 2)
+      {
+        return false;
+      }
+      const TopoDS_Face& aNeighbour =
+        TopoDS::Face(aFaces->First().IsSame(aRemoved) ? aFaces->Last() : aFaces->First());
+      if (aNeighbour.IsSame(aRemoved) || theRemoved.Contains(aNeighbour))
+      {
+        return false;
+      }
+      const bool isTangent = ChFi3d::IsTangentFaces(anEdge, aRemoved, aNeighbour);
+      // The edge as the neighbour uses it, to step into the neighbour from it.
+      TopoDS_Edge anEdgeOfNeighbour = anEdge;
+      for (TopExp_Explorer anExpN(aNeighbour, TopAbs_EDGE); anExpN.More(); anExpN.Next())
+      {
+        if (anExpN.Current().IsSame(anEdge))
+        {
+          anEdgeOfNeighbour = TopoDS::Edge(anExpN.Current());
+          break;
+        }
+      }
+      double aFirst, aLast;
+      BRep_Tool::Range(anEdge, aFirst, aLast);
+      for (int k = 0; k <= aNbSamples; ++k)
+      {
+        const double aT = aFirst + (aLast - aFirst) * (0.5 + k) / (aNbSamples + 1);
+        if (isTangent)
+        {
+          // The neighbour must turn away behind the removed face.
+          gp_Pnt2d aP2d;
+          gp_Pnt   aPIn;
+          if (BOPTools_AlgoTools3D::PointNearEdge(anEdgeOfNeighbour,
+                                                  aNeighbour,
+                                                  aT,
+                                                  1.e-3,
+                                                  aP2d,
+                                                  aPIn)
+              != 0)
+          {
+            return false;
+          }
+          const gp_Pnt aPOn = BRepAdaptor_Curve(anEdge).Value(aT);
+          if (gp_Vec(aPOn, aPIn).Dot(gp_Vec(aNormal)) >= 0.0)
+          {
+            return false;
+          }
+        }
+        else
+        {
+          gp_Dir aNeighbourNormal;
+          BOPTools_AlgoTools3D::GetNormalToFaceOnEdge(anEdgeOfNeighbour,
+                                                      aNeighbour,
+                                                      aT,
+                                                      aNeighbourNormal);
+          if (std::abs(aNeighbourNormal.Dot(aNormal)) > aSinTol)
+          {
+            return false;
+          }
+        }
+      }
+    }
+  }
+  return true;
+}
+
+//=======================================================================
+// function : singleSolidOf
+// purpose  : Returns the one solid of the offset <theOffset> of a solid,
+//           given as a solid or as its closed shell; a null shape if there
+//           is not exactly one or it is not valid.
+//=======================================================================
+static TopoDS_Shape singleSolidOf(const TopoDS_Shape& theOffset)
+{
+  TopoDS_Shape aSolid;
+  for (TopExp_Explorer anExp(theOffset, TopAbs_SOLID); anExp.More(); anExp.Next())
+  {
+    if (!aSolid.IsNull())
+    {
+      return TopoDS_Shape();
+    }
+    aSolid = anExp.Current();
+  }
+  if (aSolid.IsNull())
+  {
+    TopoDS_Shape aShell;
+    for (TopExp_Explorer anExp(theOffset, TopAbs_SHELL); anExp.More(); anExp.Next())
+    {
+      if (!aShell.IsNull())
+      {
+        return TopoDS_Shape();
+      }
+      aShell = anExp.Current();
+    }
+    if (aShell.IsNull() || !BRep_Tool::IsClosed(aShell))
+    {
+      return TopoDS_Shape();
+    }
+    TopoDS_Solid aNewSolid;
+    BRep_Builder().MakeSolid(aNewSolid);
+    BRep_Builder().Add(aNewSolid, aShell);
+    BRepLib::OrientClosedSolid(aNewSolid);
+    aSolid = aNewSolid;
+  }
+  if (!BRepCheck_Analyzer(aSolid).IsValid())
+  {
+    return TopoDS_Shape();
+  }
+  return aSolid;
+}
+
+//=======================================================================
+// function : thickSolidWithUnmovedFaces
+// purpose  : A thick solid is the solid and its offset combined: the solid
+//           less its offset inwards, the offset less the solid outwards
+//           (J.R. Rossignac, A.A.G. Requicha, Offsetting operations in solid
+//           modelling, CAGD 3(2), 1986). A removed face opens it: the offset
+//           is taken with that face unmoved, at an offset of zero, so that
+//           the offsets of its neighbours run up to it.
+//           Returns the thick solid of <theShape>, or a null shape if it
+//           cannot be built as one valid solid.
+//=======================================================================
+static TopoDS_Shape thickSolidWithUnmovedFaces(
+  const TopoDS_Shape&                                                       theShape,
+  const NCollection_IndexedMap<TopoDS_Shape, TopTools_ShapeMapHasher>&      theRemoved,
+  const NCollection_DataMap<TopoDS_Shape, double, TopTools_ShapeMapHasher>& theFaceOffset,
+  const double                                                              theOffset,
+  const double                                                              theTol,
+  const BRepOffset_Mode                                                     theMode,
+  const bool                                                                theInter,
+  const bool                                                                theSelfInter,
+  const bool                                                                theRemoveIntEdges,
+  BRepOffset_Error&                                                         theError)
+{
+  theError      = BRepOffset_UnknownError;
+  int aNbSolids = 0;
+  for (TopExp_Explorer anExp(theShape, TopAbs_SOLID); anExp.More(); anExp.Next())
+  {
+    ++aNbSolids;
+  }
+  if (aNbSolids != 1)
+  {
+    return TopoDS_Shape();
+  }
+
+  // Inwards, where the removed faces allow it (isSweptBackExact), the offset with them
+  // unmoved is the offset with every face moved and the prisms through the removed faces;
+  // else it is taken with the removed faces given an offset of zero.
+  const bool isSweptBack =
+    theOffset < 0.0 && theFaceOffset.IsEmpty() && isSweptBackExact(theShape, theRemoved);
+
+  BRepOffset_MakeOffset anOffsetMaker;
+  anOffsetMaker.Initialize(theShape,
+                           theOffset,
+                           theTol,
+                           theMode,
+                           theInter,
+                           theSelfInter,
+                           GeomAbs_Intersection,
+                           false,
+                           theRemoveIntEdges);
+  if (!isSweptBack)
+  {
+    for (NCollection_DataMap<TopoDS_Shape, double, TopTools_ShapeMapHasher>::Iterator anIt(
+           theFaceOffset);
+         anIt.More();
+         anIt.Next())
+    {
+      anOffsetMaker.SetOffsetOnFace(TopoDS::Face(anIt.Key()), anIt.Value());
+    }
+    for (int i = 1; i <= theRemoved.Extent(); ++i)
+    {
+      anOffsetMaker.SetOffsetOnFace(TopoDS::Face(theRemoved(i)), 0.0);
+    }
+  }
+  anOffsetMaker.MakeOffsetShape();
+  if (!anOffsetMaker.IsDone() || anOffsetMaker.Shape().IsNull())
+  {
+    if (anOffsetMaker.Error() != BRepOffset_NoError)
+    {
+      theError = anOffsetMaker.Error();
+    }
+    return TopoDS_Shape();
+  }
+  const TopoDS_Shape anOffsetSolid = singleSolidOf(anOffsetMaker.Shape());
+  if (anOffsetSolid.IsNull())
+  {
+    return TopoDS_Shape();
+  }
+
+  NCollection_List<TopoDS_Shape> aTools;
+  aTools.Append(theOffset < 0.0 ? anOffsetSolid : theShape);
+  if (isSweptBack)
+  {
+    for (int i = 1; i <= theRemoved.Extent(); ++i)
+    {
+      const TopoDS_Face& aRemoved = TopoDS::Face(theRemoved(i));
+      gp_Dir             aNormal;
+      outwardNormalOfPlane(theShape, aRemoved, aNormal);
+      const NCollection_List<TopoDS_Shape>& anImages = anOffsetMaker.Generated(aRemoved);
+      if (anImages.IsEmpty())
+      {
+        return TopoDS_Shape();
+      }
+      for (NCollection_List<TopoDS_Shape>::Iterator anIt(anImages); anIt.More(); anIt.Next())
+      {
+        if (anIt.Value().ShapeType() != TopAbs_FACE)
+        {
+          return TopoDS_Shape();
+        }
+        BRepPrimAPI_MakePrism aPrism(anIt.Value(), gp_Vec(aNormal) * std::abs(theOffset));
+        if (!aPrism.IsDone())
+        {
+          return TopoDS_Shape();
+        }
+        aTools.Append(aPrism.Shape());
+      }
+    }
+  }
+
+  NCollection_List<TopoDS_Shape> anArguments;
+  anArguments.Append(theOffset < 0.0 ? theShape : anOffsetSolid);
+  BRepAlgoAPI_Cut aCut;
+  aCut.SetArguments(anArguments);
+  aCut.SetTools(aTools);
+  aCut.Build();
+  if (!aCut.IsDone() || aCut.HasErrors())
+  {
+    return TopoDS_Shape();
+  }
+  TopoDS_Shape aResult;
+  for (TopExp_Explorer anExp(aCut.Shape(), TopAbs_SOLID); anExp.More(); anExp.Next())
+  {
+    if (!aResult.IsNull())
+    {
+      return TopoDS_Shape();
+    }
+    aResult = anExp.Current();
+  }
+  if (aResult.IsNull() || !BRepCheck_Analyzer(aResult).IsValid())
+  {
+    return TopoDS_Shape();
+  }
+  theError = BRepOffset_NoError;
+  return aResult;
+}
+
 //=================================================================================================
 
 void BRepOffset_MakeOffset::MakeThickSolid(const Message_ProgressRange& theRange)
 {
+  // A removed face tangent to a kept face cannot bound the offset of that face: the
+  // thick solid is then the solid and its offset combined, the removed faces unmoved.
+  // Inwards only: outwards, the offset with unmoved faces is not reliable yet.
+  if (!myThickening && myOffset < 0.0 && !myOriginalFaces.IsEmpty()
+      && hasTangentRemovedFace(myShape, myOriginalFaces)
+      && isJoinedByIntersection(myShape, myOffset, myTol, myJoin))
+  {
+    myDone        = false;
+    myOffsetShape = thickSolidWithUnmovedFaces(myShape,
+                                               myOriginalFaces,
+                                               myFaceOffset,
+                                               myOffset,
+                                               myTol,
+                                               myMode,
+                                               myInter,
+                                               mySelfInter,
+                                               myRemoveIntEdges,
+                                               myError);
+    myDone        = !myOffsetShape.IsNull();
+    return;
+  }
+
   //--------------------------------------------------------------
   // Construction of shell parallel to shell (initial without cap).
   //--------------------------------------------------------------
