@@ -851,6 +851,94 @@ void BRepOffset_MakeOffset::SetFacesWithOffset()
   }
 }
 
+//=======================================================================
+// function : tangentOffsetsCross
+// purpose  : Returns true if two faces of <theShape> tangent along an
+//           edge are to move by different offsets whose surfaces cross
+//           near the edge. Across the edge the faces are, to second order,
+//           z = -k1 x^2 / 2 and z = -k2 x^2 / 2 along their common normal z,
+//           of normal curvatures k1, k2 (positive turning away behind);
+//           moved by o1 and o2, each extended past the edge meets the
+//           other where x^2 = 2 (o1 - o2) / (k1 - k2), so they cross when
+//           that is positive. The gap between their offsets is then no
+//           step along the normal but the region past that crossing, which
+//           the face closing gaps at tangent edges does not bound.
+//=======================================================================
+static bool tangentOffsetsCross(
+  const TopoDS_Shape&                                                       theShape,
+  const NCollection_DataMap<TopoDS_Shape, double, TopTools_ShapeMapHasher>& theFaceOffset,
+  const double                                                              theOffset)
+{
+  NCollection_IndexedDataMap<TopoDS_Shape, NCollection_List<TopoDS_Shape>, TopTools_ShapeMapHasher>
+    anEdgeFaces;
+  TopExp::MapShapesAndUniqueAncestors(theShape, TopAbs_EDGE, TopAbs_FACE, anEdgeFaces);
+  for (int i = 1; i <= anEdgeFaces.Extent(); ++i)
+  {
+    const TopoDS_Edge&                    anEdge = TopoDS::Edge(anEdgeFaces.FindKey(i));
+    const NCollection_List<TopoDS_Shape>& aFaces = anEdgeFaces(i);
+    if (aFaces.Extent() != 2 || BRep_Tool::Degenerated(anEdge))
+    {
+      continue;
+    }
+    const TopoDS_Face& aF1  = TopoDS::Face(aFaces.First());
+    const TopoDS_Face& aF2  = TopoDS::Face(aFaces.Last());
+    const double*      pO1  = theFaceOffset.Seek(aF1);
+    const double*      pO2  = theFaceOffset.Seek(aF2);
+    const double       anO1 = pO1 != nullptr ? *pO1 : theOffset;
+    const double       anO2 = pO2 != nullptr ? *pO2 : theOffset;
+    if (std::abs(anO1 - anO2) <= Precision::Confusion()
+        || !ChFi3d::IsTangentFaces(anEdge, aF1, aF2))
+    {
+      continue;
+    }
+    // The faces as they use the edge, to step into each from it.
+    TopoDS_Edge anEdges[2] = {anEdge, anEdge};
+    for (int j = 0; j < 2; ++j)
+    {
+      for (TopExp_Explorer anExp(j == 0 ? aF1 : aF2, TopAbs_EDGE); anExp.More(); anExp.Next())
+      {
+        if (anExp.Current().IsSame(anEdge))
+        {
+          anEdges[j] = TopoDS::Edge(anExp.Current());
+          break;
+        }
+      }
+    }
+    double aFirst, aLast;
+    BRep_Tool::Range(anEdge, aFirst, aLast);
+    const double aT = 0.5 * (aFirst + aLast);
+    const gp_Pnt aP = BRepAdaptor_Curve(anEdge).Value(aT);
+    gp_Dir       aNormal;
+    // The normal along which the face moves by its offset: out of the solid.
+    BOPTools_AlgoTools3D::GetNormalToFaceOnEdge(anEdges[0], aF1, aT, aNormal);
+    if (aF1.Orientation() == TopAbs_REVERSED)
+    {
+      aNormal.Reverse();
+    }
+    double aK[2];
+    bool   isDone = true;
+    for (int j = 0; j < 2 && isDone; ++j)
+    {
+      gp_Pnt2d aP2d;
+      gp_Pnt   aPIn;
+      isDone =
+        BOPTools_AlgoTools3D::PointNearEdge(anEdges[j], j == 0 ? aF1 : aF2, aT, 1.e-3, aP2d, aPIn)
+        == 0;
+      const gp_Vec aV(aP, aPIn);
+      const double aS2 = aV.SquareMagnitude();
+      isDone           = isDone && aS2 > gp::Resolution();
+      aK[j]            = isDone ? -2.0 * aV.Dot(gp_Vec(aNormal)) / aS2 : 0.0;
+    }
+    // A crossing too far to be told from tangency is no crossing.
+    if (isDone && std::abs(aK[0] - aK[1]) > Precision::Confusion()
+        && (anO1 - anO2) / (aK[0] - aK[1]) > 0.0)
+    {
+      return true;
+    }
+  }
+  return false;
+}
+
 //=================================================================================================
 
 void BRepOffset_MakeOffset::MakeOffsetShape(const Message_ProgressRange& theRange)
@@ -901,6 +989,13 @@ void BRepOffset_MakeOffset::MakeOffsetShape(const Message_ProgressRange& theRang
   // There are possible second variant: analytical continuation of arcsin.
   double TolAngleCoeff = std::min(myTol / (std::abs(myOffset * 0.5) + Precision::Confusion()), 1.0);
   double TolAngle      = 4 * std::asin(TolAngleCoeff);
+  // Tangent faces whose offsets of their own cross near their edge would be joined across a
+  // gap they do not bound: nothing is built rather than a wrong shape.
+  if (!myFaceOffset.IsEmpty() && tangentOffsetsCross(myFaceComp, myFaceOffset, myOffset))
+  {
+    myError = BRepOffset_UnknownError;
+    return;
+  }
   // Tangent faces of different offsets leave a gap between their offsets, closed by a
   // face through their edge: whatever the surfaces, when faces have their own offsets.
   if ((myJoin == GeomAbs_Intersection) && ((myInter && myIsPlanar) || !myFaceOffset.IsEmpty()))
@@ -936,6 +1031,10 @@ void BRepOffset_MakeOffset::MakeOffsetShape(const Message_ProgressRange& theRang
   // MaJ of SD Face - Offset
   //----------------------------
   UpdateFaceOffset();
+  if (myError != BRepOffset_NoError)
+  {
+    return;
+  }
 
   if (myJoin == GeomAbs_Arc)
   {
@@ -3032,6 +3131,16 @@ void BRepOffset_MakeOffset::UpdateFaceOffset()
       if (!M.Add(FF))
       {
         continue;
+      }
+      // The faces joined to F without anything between their offsets move with it. One
+      // asked to move otherwise, by its own offset or by the default, cannot: giving it
+      // F's offset would build another shape than the one asked for, so nothing is built.
+      const double* pRequested = CopiedMap.Seek(FF);
+      if (std::abs((pRequested != nullptr ? *pRequested : myOffset) - CurOffset)
+          > Precision::Confusion())
+      {
+        myError = BRepOffset_UnknownError;
+        return;
       }
       if (myFaceOffset.IsBound(FF))
       {
