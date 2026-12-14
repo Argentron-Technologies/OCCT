@@ -1228,7 +1228,13 @@ void BRepOffset_MakeOffset::MakeOffsetFaces(
     }
     const TopoDS_Face& aF = TopoDS::Face(aItLF.Value());
     aCurOffset            = myFaceOffset.IsBound(aF) ? myFaceOffset(aF) : myOffset;
-    BRepOffset_Offset              OF(aF, aCurOffset, ShapeTgt, OffsetOutside, myJoin);
+    BRepOffset_Offset OF(aF, aCurOffset, ShapeTgt, OffsetOutside, myJoin);
+    if (OF.Status() == BRepOffset_Degenerated)
+    {
+      // No face, nor edges to share with its tangent neighbours (see isCollapsedOffset()).
+      theMapSF.Bind(aF, OF);
+      continue;
+    }
     NCollection_List<TopoDS_Shape> Let;
     myAnalyse.Edges(aF, ChFiDS_Tangential, Let);
     NCollection_List<TopoDS_Shape>::Iterator itl(Let);
@@ -1883,6 +1889,91 @@ void BRepOffset_MakeOffset::BuildFaceComp()
 }
 
 //=================================================================================================
+// A face whose offset collapses (a round of radius the offset or less: Reversed, or
+// Degenerated) is not built. Its neighbours then meet beyond it, where they cross: the offset
+// of the edge they shared with it does not bound them, or they would overhang each other by
+// the remaining radius, too little, as it nears zero, to be cut off cleanly.
+
+static bool isCollapsedOffset(
+  const NCollection_DataMap<TopoDS_Shape, BRepOffset_Offset, TopTools_ShapeMapHasher>& theMapSF,
+  const TopoDS_Shape&                                                                  theShape)
+{
+  if (theShape.ShapeType() != TopAbs_FACE || !theMapSF.IsBound(theShape))
+  {
+    return false;
+  }
+  const BRepOffset_Status aStatus = theMapSF(theShape).Status();
+  return aStatus == BRepOffset_Reversed || aStatus == BRepOffset_Degenerated;
+}
+
+static bool isAlongCollapsedFace(
+  const BRepOffset_Analyse&                                                            theAnalyse,
+  const NCollection_DataMap<TopoDS_Shape, BRepOffset_Offset, TopTools_ShapeMapHasher>& theMapSF,
+  const TopoDS_Edge&                                                                   theEdge,
+  const TopoDS_Shape&                                                                  theFace)
+{
+  if (!theAnalyse.HasAncestor(theEdge))
+  {
+    return false;
+  }
+  for (const TopoDS_Shape& anAnc : theAnalyse.Ancestors(theEdge))
+  {
+    if (!anAnc.IsSame(theFace) && isCollapsedOffset(theMapSF, anAnc))
+    {
+      return true;
+    }
+  }
+  return false;
+}
+
+// Whether a round's offset (a cylinder, sphere or torus) collapses onto its axis, or to within
+// twice theTol of it: its neighbours then end within the tolerances of their vertices of where
+// they cross, which cannot be told apart from it, and the piece of either beyond the other is
+// not cut off. Nothing is built rather than a shape wrong by as much.
+
+static bool hasRoundOffsetBelowTolerance(
+  const NCollection_DataMap<TopoDS_Shape, BRepOffset_Offset, TopTools_ShapeMapHasher>& theMapSF,
+  const double                                                                         theTol)
+{
+  for (NCollection_DataMap<TopoDS_Shape, BRepOffset_Offset, TopTools_ShapeMapHasher>::Iterator anIt(
+         theMapSF);
+       anIt.More();
+       anIt.Next())
+  {
+    const BRepOffset_Offset& anOffset = anIt.Value();
+    if (anOffset.Status() == BRepOffset_Degenerated)
+    {
+      return true;
+    }
+    if (anOffset.Face().IsNull())
+    {
+      continue;
+    }
+    const BRepAdaptor_Surface aSurface(anOffset.Face(), false);
+    double                    aRadius = -1.0;
+    switch (aSurface.GetType())
+    {
+      case GeomAbs_Cylinder:
+        aRadius = aSurface.Cylinder().Radius();
+        break;
+      case GeomAbs_Sphere:
+        aRadius = aSurface.Sphere().Radius();
+        break;
+      case GeomAbs_Torus:
+        aRadius = aSurface.Torus().MinorRadius();
+        break;
+      default:
+        break;
+    }
+    if (aRadius >= 0.0 && aRadius <= 2.0 * theTol)
+    {
+      return true;
+    }
+  }
+  return false;
+}
+
+//=================================================================================================
 
 void BRepOffset_MakeOffset::BuildOffsetByArc(const Message_ProgressRange& theRange)
 {
@@ -1897,6 +1988,11 @@ void BRepOffset_MakeOffset::BuildOffsetByArc(const Message_ProgressRange& theRan
   MakeOffsetFaces(MapSF, aPSOuter.Next());
   if (myError != BRepOffset_NoError)
   {
+    return;
+  }
+  if (hasRoundOffsetBelowTolerance(MapSF, myTol))
+  {
+    myError = BRepOffset_UnknownError;
     return;
   }
   //--------------------------------------------------------
@@ -2074,6 +2170,9 @@ void BRepOffset_MakeOffset::BuildOffsetByArc(const Message_ProgressRange& theRan
   {
     RT = ChFiDS_Convex;
   }
+  const auto isAlongCollapsed = [&](const TopoDS_Edge& theEdge, const TopoDS_Shape& theFace) {
+    return isAlongCollapsedFace(myAnalyse, MapSF, theEdge, theFace);
+  };
   NCollection_DataMap<TopoDS_Shape, BRepOffset_Offset, TopTools_ShapeMapHasher>::Iterator It(MapSF);
   Message_ProgressScope aPS3(aPSOuter.Next(), nullptr, MapSF.Length());
   for (; It.More(); It.Next(), aPS3.Next())
@@ -2109,7 +2208,7 @@ void BRepOffset_MakeOffset::BuildOffsetByArc(const Message_ProgressRange& theRan
         //--------------------------------------------------------------------
         const TopoDS_Edge&                           E = TopoDS::Edge(Exp.Current());
         const NCollection_List<BRepOffset_Interval>& L = myAnalyse.Type(E);
-        if (!L.IsEmpty() && L.First().Type() != RT)
+        if (!L.IsEmpty() && L.First().Type() != RT && !isAlongCollapsed(E, SI))
         {
           TopAbs_Orientation OO          = E.Orientation();
           TopoDS_Shape       aLocalShape = It.Value().Generated(E);
@@ -2187,6 +2286,12 @@ void BRepOffset_MakeOffset::ToContext(
         const NCollection_List<TopoDS_Shape>& LEA = myAnalyse.Ancestors(E);
         for (itl.Initialize(LEA); itl.More(); itl.Next())
         {
+          if (isCollapsedOffset(MapSF, itl.Value()))
+          {
+            // Not built (see isCollapsedOffset()): dropped from the map below.
+            FacesToBuild.Add(itl.Value());
+            continue;
+          }
           const BRepOffset_Offset& OF = MapSF(itl.Value());
           FacesToBuild.Add(itl.Value());
           MEF.Bind(OF.Generated(E), CF);
@@ -2225,7 +2330,11 @@ void BRepOffset_MakeOffset::ToContext(
   for (j = 1; j <= FacesToBuild.Extent(); j++)
   {
     const TopoDS_Shape& S = FacesToBuild(j);
-    BRepOffset_Offset   BOF;
+    if (isCollapsedOffset(MapSF, S))
+    {
+      continue;
+    }
+    BRepOffset_Offset BOF;
     BOF = MapSF(S);
     F   = TopoDS::Face(BOF.Face());
     BRepOffset_Tool::ExtentFace(F, Created, MEF, Side, myTol, NF);
@@ -2247,7 +2356,7 @@ void BRepOffset_MakeOffset::ToContext(
         OE                                             = BOF.Generated(E);
         Or                                             = E.Orientation();
         OE.Orientation(Or);
-        if (!L.IsEmpty() && L.First().Type() != RT)
+        if (!L.IsEmpty() && L.First().Type() != RT && !isAlongCollapsedFace(myAnalyse, MapSF, E, S))
         {
           if (Created.IsBound(OE))
           {

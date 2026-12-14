@@ -16,6 +16,10 @@
 #include <BRepOffsetAPI_MakeOffset.hxx>
 #include <BRepOffsetAPI_MakeThickSolid.hxx>
 #include <BRepOffsetAPI_ThruSections.hxx>
+#include <BRepFilletAPI_MakeFillet.hxx>
+#include <NCollection_IndexedMap.hxx>
+#include <TopExp.hxx>
+#include <TopTools_ShapeMapHasher.hxx>
 #include <BRepOffset_MakeOffset.hxx>
 #include <BRepOffset_Analyse.hxx>
 #include <BRepOffset_Error.hxx>
@@ -434,7 +438,7 @@ static TopoDS_Wire MakePolygonalWire(const gp_Pnt& theCenter,
   {
     double anAngle = 2.0 * M_PI * i / theNbSides;
     gp_Pnt aPnt    = theCenter.Translated(gp_Vec(aXDir) * theRadius * cos(anAngle)
-                                       + gp_Vec(aYDir) * theRadius * sin(anAngle));
+                                          + gp_Vec(aYDir) * theRadius * sin(anAngle));
     aPolygon.Add(aPnt);
   }
 
@@ -1434,5 +1438,72 @@ TEST(BRepOffset_MakeOffsetTest, EllipticOffset_UsesRequestedSide)
         EXPECT_NEAR(aProperties.Mass(), anExpectedLength, 0.001);
       }
     }
+  }
+}
+
+// A box with its vertical edges rounded at r, shelled inwards by t with its top open: the
+// inner corners are rounds of radius r - t, or sharp for r <= t. As r nears t a round's
+// offset collapses onto its axis. Its neighbours then meet where they cross: exact for
+// r - t = -1e-3 (an invalid shell before), and nothing is built, rather than a shape wrong
+// by up to the tolerance, when it collapses to within twice the tolerance, r = t included
+// (a construction error before).
+TEST(BRepOffset_MakeOffsetTest, ThickSolid_RoundsCollapsingToTheirAxis)
+{
+  const double a = 40.0, b = 30.0, c = 20.0, t = 1.0, aTol = 1.0e-4;
+  for (const double r : {0.99, 0.999, 0.9999, 1.0, 1.0001, 1.001})
+  {
+    SCOPED_TRACE(::testing::Message() << "r " << r);
+    BRepPrimAPI_MakeBox                                           aBox(a, b, c);
+    BRepFilletAPI_MakeFillet                                      aFillet(aBox.Shape());
+    NCollection_IndexedMap<TopoDS_Shape, TopTools_ShapeMapHasher> anEdges;
+    TopExp::MapShapes(aBox.Shape(), TopAbs_EDGE, anEdges);
+    for (const TopoDS_Shape& anEdge : anEdges)
+    {
+      if (std::abs(BRepAdaptor_Curve(TopoDS::Edge(anEdge)).Line().Direction().Z()) > 0.5)
+      {
+        aFillet.Add(r, TopoDS::Edge(anEdge));
+      }
+    }
+    aFillet.Build();
+    ASSERT_TRUE(aFillet.IsDone());
+    TopoDS_Face aTop;
+    for (TopExp_Explorer anExp(aFillet.Shape(), TopAbs_FACE); anExp.More(); anExp.Next())
+    {
+      const BRepAdaptor_Surface aSurface(TopoDS::Face(anExp.Current()));
+      if (aSurface.GetType() == GeomAbs_Plane
+          && std::abs(aSurface.Plane().Axis().Direction().Z()) > 0.5
+          && std::abs(aSurface.Plane().Location().Z() - c) < Precision::Confusion())
+      {
+        aTop = TopoDS::Face(anExp.Current());
+      }
+    }
+    ASSERT_FALSE(aTop.IsNull());
+    NCollection_List<TopoDS_Shape> aRemoved;
+    aRemoved.Append(aTop);
+
+    BRepOffsetAPI_MakeThickSolid aMaker;
+    aMaker.MakeThickSolidByJoin(aFillet.Shape(),
+                                aRemoved,
+                                -t,
+                                aTol,
+                                BRepOffset_Skin,
+                                true,
+                                false,
+                                GeomAbs_Arc,
+                                true);
+    if (std::abs(r - t) <= 2.0 * aTol)
+    {
+      EXPECT_FALSE(aMaker.IsDone());
+      continue;
+    }
+    ASSERT_TRUE(aMaker.IsDone());
+    EXPECT_TRUE(BRepCheck_Analyzer(aMaker.Shape()).IsValid());
+    const double anInner = std::max(r - t, 0.0);
+    const double anOut   = a * b - (4.0 - M_PI) * r * r;
+    const double anIn    = (a - 2.0 * t) * (b - 2.0 * t) - (4.0 - M_PI) * anInner * anInner;
+    const double anExact = anOut * c - anIn * (c - t);
+    GProp_GProps aProps;
+    BRepGProp::VolumeProperties(aMaker.Shape(), aProps);
+    EXPECT_NEAR(aProps.Mass(), anExact, 1.0e-9 * anExact);
   }
 }
