@@ -36,6 +36,9 @@
 #include <BRep_Tool.hxx>
 #include <BRepTools.hxx>
 #include <Geom_Ellipse.hxx>
+#include <Geom_RectangularTrimmedSurface.hxx>
+#include <Geom_OffsetSurface.hxx>
+#include <GC_MakeSegment.hxx>
 #include <Geom_SurfaceOfRevolution.hxx>
 #include <Precision.hxx>
 #include <TopoDS.hxx>
@@ -635,6 +638,39 @@ TEST_F(DESTEP_ProviderTest, XdeBug_27722_EllipseRevolutionTopology)
   EXPECT_TRUE(isRestoredValid);
   EXPECT_FALSE(hasTopologyDifference);
   EXPECT_GT(CountShapeElements(aRestored, TopAbs_FACE), 0);
+}
+
+// A face on an offset of a rectangular trimmed surface of revolution: the trimming
+// parameters along the revolution are angles, written in the plane angle unit of the file.
+TEST_F(DESTEP_ProviderTest, OffsetOfTrimmedRevolution_RoundTrip)
+{
+  const occ::handle<Geom_Curve> aMeridian =
+    GC_MakeSegment(gp_Pnt(10.0, 0.0, 0.0), gp_Pnt(5.0, 0.0, 10.0)).Value();
+  const occ::handle<Geom_SurfaceOfRevolution> aRevolution =
+    new Geom_SurfaceOfRevolution(aMeridian, gp_Ax1(gp_Pnt(0.0, 0.0, 0.0), gp_Dir(0.0, 0.0, 1.0)));
+  double aU1, aU2, aV1, aV2;
+  aRevolution->Bounds(aU1, aU2, aV1, aV2);
+  const occ::handle<Geom_RectangularTrimmedSurface> aTrimmed =
+    new Geom_RectangularTrimmedSurface(aRevolution, 0.0, 1.5 * M_PI, aV1, aV2);
+  const occ::handle<Geom_OffsetSurface> anOffset = new Geom_OffsetSurface(aTrimmed, 1.0);
+  const TopoDS_Face aSource = BRepBuilderAPI_MakeFace(anOffset, Precision::Confusion()).Face();
+  ASSERT_TRUE(BRepCheck_Analyzer(aSource).IsValid());
+
+  std::ostringstream           aWriteStream;
+  DE_Provider::WriteStreamList aWriteStreams;
+  aWriteStreams.Append(DE_Provider::WriteStreamNode("offset.step", aWriteStream));
+  ASSERT_TRUE(myProvider->Write(aWriteStreams, aSource));
+  std::istringstream          aReadStream(aWriteStream.str());
+  DE_Provider::ReadStreamList aReadStreams;
+  aReadStreams.Append(DE_Provider::ReadStreamNode("offset.step", aReadStream));
+  TopoDS_Shape aRestored;
+  ASSERT_TRUE(myProvider->Read(aReadStreams, aRestored));
+  EXPECT_TRUE(BRepCheck_Analyzer(aRestored).IsValid());
+
+  GProp_GProps aSourceProps, aRestoredProps;
+  BRepGProp::SurfaceProperties(aSource, aSourceProps);
+  BRepGProp::SurfaceProperties(aRestored, aRestoredProps);
+  EXPECT_NEAR(aRestoredProps.Mass(), aSourceProps.Mass(), 1.0e-6 * aSourceProps.Mass());
 }
 
 // Test stream-based document write and read operations

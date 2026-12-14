@@ -66,7 +66,8 @@ GeomToStep_MakeRectangularTrimmedSurface::GeomToStep_MakeRectangularTrimmedSurfa
   // Modification of the Trimming Parameters ?
   // -----------------------------------------
 
-  double                    AngleFact  = 180. / M_PI;
+  // The parameters are written in the plane angle unit of the file, as the reader expects.
+  double                    AngleFact  = 1. / theLocalFactors.PlaneAngleFactor();
   double                    uFact      = 1.;
   double                    vFact      = 1.;
   double                    LengthFact = theLocalFactors.LengthFactor();
