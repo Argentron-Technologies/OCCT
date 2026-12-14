@@ -1450,6 +1450,36 @@ void BRepOffset_MakeOffset::BuildOffsetByInter(const Message_ProgressRange& theR
   NCollection_List<TopoDS_Shape> LFE;
   BRepAlgo_Image                 IMOE;
   GetEnlargedFaces(aLFaces, MapSF, MES, aFacesOrigins, IMOE, LFE);
+  // A face not enlarged, as one meeting its neighbours only tangentially, shares the
+  // offsets of its edges with them: where a neighbour was enlarged, those were replaced
+  // by the extended and trimmed ones, and the face is rebuilt on them too.
+  for (NCollection_List<TopoDS_Shape>::Iterator it(aLFaces); it.More(); it.Next())
+  {
+    const TopoDS_Shape& FI  = it.Value();
+    const TopoDS_Shape& OFI = MapSF(FI).Face();
+    if (MES.IsBound(OFI) || !AsDes->HasDescendant(OFI))
+    {
+      continue;
+    }
+    NCollection_Map<TopoDS_Shape, TopTools_ShapeMapHasher> anOwnEdges;
+    for (Exp.Init(OFI, TopAbs_EDGE); Exp.More(); Exp.Next())
+    {
+      anOwnEdges.Add(Exp.Current());
+    }
+    bool isReplaced = false;
+    for (NCollection_List<TopoDS_Shape>::Iterator itE(AsDes->Descendant(OFI));
+         itE.More() && !isReplaced;
+         itE.Next())
+    {
+      isReplaced = !anOwnEdges.Contains(itE.Value());
+    }
+    if (isReplaced)
+    {
+      LFE.Append(OFI);
+      IMOE.SetRoot(OFI);
+      aFacesOrigins.Bind(OFI, FI);
+    }
+  }
   //
   NCollection_List<TopoDS_Shape>::Iterator itLFE(LFE);
   Message_ProgressScope aPS2d(aPSOuter.Next(aSteps(BuildOffsetByInter_CompleteEdgesIntersection)),
@@ -1558,9 +1588,13 @@ void BRepOffset_MakeOffset::BuildOffsetByInter(const Message_ProgressRange& theR
     const TopoDS_Shape& FI = it.Value();
     myInitOffsetFace.SetRoot(FI);
     TopoDS_Face OF = MapSF(FI).Face();
-    if (MES.IsBound(OF))
+    // A face rebuilt without being enlarged has its images as the enlarged ones.
+    if (MES.IsBound(OF) || IMOE.HasImage(OF))
     {
-      OF = TopoDS::Face(MES(OF));
+      if (MES.IsBound(OF))
+      {
+        OF = TopoDS::Face(MES(OF));
+      }
       if (IMOE.HasImage(OF))
       {
         const NCollection_List<TopoDS_Shape>& LOFE = IMOE.Image(OF);

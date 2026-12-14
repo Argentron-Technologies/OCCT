@@ -25,6 +25,8 @@
 #include <BRep_TEdge.hxx>
 #include <BRep_Builder.hxx>
 #include <BRepAdaptor_Curve.hxx>
+#include <IntTools_Context.hxx>
+#include <NCollection_Array1.hxx>
 #include <BRepAdaptor_Curve2d.hxx>
 #include <BRepAdaptor_Surface.hxx>
 #include <BRepAlgo_AsDes.hxx>
@@ -107,6 +109,8 @@
 #include <NCollection_Sequence.hxx>
 
 #include <cstdio>
+
+#include <functional>
 
 // The constant defines the maximal value to enlarge surfaces.
 // It is limited to 1.e+7. This limitation is justified by the
@@ -1259,6 +1263,219 @@ static TopoDS_Edge Glue(const TopoDS_Edge&   E1,
   return newEdge;
 }
 
+//=======================================================================
+// function : makeBranches
+// purpose  : Splits the section edges <theEdges> into chains of connected
+//           edges. Where more than two edges meet, as at a point where two
+//           intersection curves cross, an edge is chained only with the one
+//           continuing it smoothly: the curves are separate branches.
+//=======================================================================
+static void makeBranches(const TopoDS_Shape& theEdges, NCollection_List<TopoDS_Shape>& theChains)
+{
+  NCollection_IndexedDataMap<TopoDS_Shape, NCollection_List<TopoDS_Shape>, TopTools_ShapeMapHasher>
+    aVertexEdges;
+  TopExp::MapShapesAndUniqueAncestors(theEdges, TopAbs_VERTEX, TopAbs_EDGE, aVertexEdges);
+  NCollection_IndexedMap<TopoDS_Shape, TopTools_ShapeMapHasher> anEdges;
+  TopExp::MapShapes(theEdges, TopAbs_EDGE, anEdges);
+
+  // Direction of the edge leaving the vertex.
+  const auto anOutgoing = [](const TopoDS_Edge& theEdge, const TopoDS_Vertex& theVertex) {
+    const BRepAdaptor_Curve aCurve(theEdge);
+    const bool              isFirst = TopExp::FirstVertex(theEdge).IsSame(theVertex);
+    gp_Pnt                  aP;
+    gp_Vec                  aD;
+    aCurve.D1(isFirst ? aCurve.FirstParameter() : aCurve.LastParameter(), aP, aD);
+    return isFirst ? aD : -aD;
+  };
+
+  // Union-find over the edges.
+  NCollection_Array1<int> aParent(1, anEdges.Extent());
+  for (int i = 1; i <= anEdges.Extent(); ++i)
+  {
+    aParent(i) = i;
+  }
+  const std::function<int(int)> aRoot = [&](int theIndex) {
+    while (aParent(theIndex) != theIndex)
+    {
+      aParent(theIndex) = aParent(aParent(theIndex));
+      theIndex          = aParent(theIndex);
+    }
+    return theIndex;
+  };
+  const auto aUnite = [&](const TopoDS_Shape& theE1, const TopoDS_Shape& theE2) {
+    aParent(aRoot(anEdges.FindIndex(theE1))) = aRoot(anEdges.FindIndex(theE2));
+  };
+
+  for (int i = 1; i <= aVertexEdges.Extent(); ++i)
+  {
+    const TopoDS_Vertex&                  aV  = TopoDS::Vertex(aVertexEdges.FindKey(i));
+    const NCollection_List<TopoDS_Shape>& aLE = aVertexEdges(i);
+    if (aLE.Extent() <= 2)
+    {
+      if (aLE.Extent() == 2)
+      {
+        aUnite(aLE.First(), aLE.Last());
+      }
+      continue;
+    }
+    for (NCollection_List<TopoDS_Shape>::Iterator anIt1(aLE); anIt1.More(); anIt1.Next())
+    {
+      const gp_Vec                             aD1   = anOutgoing(TopoDS::Edge(anIt1.Value()), aV);
+      NCollection_List<TopoDS_Shape>::Iterator anIt2 = anIt1;
+      for (anIt2.Next(); anIt2.More(); anIt2.Next())
+      {
+        const gp_Vec aD2 = anOutgoing(TopoDS::Edge(anIt2.Value()), aV);
+        if (aD1.Magnitude() > gp::Resolution() && aD2.Magnitude() > gp::Resolution()
+            && aD1.IsOpposite(aD2, Precision::Angular() * 100.))
+        {
+          aUnite(anIt1.Value(), anIt2.Value());
+        }
+      }
+    }
+  }
+
+  NCollection_DataMap<int, TopoDS_Compound> aChains;
+  BRep_Builder                              aBB;
+  for (int i = 1; i <= anEdges.Extent(); ++i)
+  {
+    const int        aR     = aRoot(i);
+    TopoDS_Compound* aChain = aChains.ChangeSeek(aR);
+    if (aChain == nullptr)
+    {
+      aChain = aChains.Bound(aR, TopoDS_Compound());
+      aBB.MakeCompound(*aChain);
+    }
+    aBB.Add(*aChain, anEdges(i));
+  }
+  for (NCollection_DataMap<int, TopoDS_Compound>::Iterator anIt(aChains); anIt.More(); anIt.Next())
+  {
+    theChains.Append(anIt.Value());
+  }
+}
+
+//=======================================================================
+// function : joinPiecesOfCurve
+// purpose  : Joins the section edges <theEdges>, if they are adjacent pieces
+//           of one curve, into one edge on that curve, with its p-curves on
+//           <theF1> and <theF2>. Returns a null edge otherwise.
+//=======================================================================
+static TopoDS_Edge joinPiecesOfCurve(const NCollection_List<TopoDS_Shape>& theEdges,
+                                     const TopoDS_Face&                    theF1,
+                                     const TopoDS_Face&                    theF2,
+                                     const occ::handle<IntTools_Context>&  theContext)
+{
+  occ::handle<Geom_Curve> aBase;
+  double                  aTol = Precision::Confusion();
+  // Parameter intervals of the pieces on the curve of the first one.
+  NCollection_Sequence<std::pair<double, double>> anIntervals;
+  for (NCollection_List<TopoDS_Shape>::Iterator anIt(theEdges); anIt.More(); anIt.Next())
+  {
+    const TopoDS_Edge&      anEdge = TopoDS::Edge(anIt.Value());
+    double                  aF, aL;
+    occ::handle<Geom_Curve> aCurve = BRep_Tool::Curve(anEdge, aF, aL);
+    if (aCurve.IsNull())
+    {
+      return TopoDS_Edge();
+    }
+    aTol = std::max(aTol, BRep_Tool::Tolerance(anEdge));
+    if (aBase.IsNull())
+    {
+      aBase = aCurve;
+      while (const occ::handle<Geom_TrimmedCurve> aTrimmed =
+               occ::down_cast<Geom_TrimmedCurve>(aBase))
+      {
+        aBase = aTrimmed->BasisCurve();
+      }
+    }
+    // The piece lies on the curve: its ends and middle project onto it.
+    double aParams[3];
+    for (int i = 0; i < 3; ++i)
+    {
+      const gp_Pnt                aP = aCurve->Value(aF + 0.5 * i * (aL - aF));
+      GeomAPI_ProjectPointOnCurve aProj(aP, aBase);
+      if (aProj.NbPoints() == 0 || aProj.LowerDistance() > 10. * aTol)
+      {
+        return TopoDS_Edge();
+      }
+      aParams[i] = aProj.LowerDistanceParameter();
+    }
+    double aA = aParams[0], aM = aParams[1], aB = aParams[2];
+    if (aBase->IsPeriodic())
+    {
+      // The interval from the first end through the middle to the last.
+      const double aT = aBase->Period();
+      aM              = ElCLib::InPeriod(aM, aA, aA + aT);
+      aB              = ElCLib::InPeriod(aB, aA, aA + aT);
+      if (aM > aB)
+      {
+        aB = ElCLib::InPeriod(aParams[2], aA - aT, aA);
+        std::swap(aA, aB);
+      }
+    }
+    else if (aA > aB)
+    {
+      std::swap(aA, aB);
+    }
+    anIntervals.Append(std::make_pair(aA, aB));
+  }
+
+  // Union of the intervals, required to be one interval.
+  const double aPTol = std::max(Precision::PConfusion(), 10. * aTol);
+  double       aLow = anIntervals.First().first, aHigh = anIntervals.First().second;
+  anIntervals.Remove(1);
+  const double aPeriod = aBase->IsPeriodic() ? aBase->Period() : 0.0;
+  while (!anIntervals.IsEmpty())
+  {
+    bool isJoined = false;
+    for (int i = 1; i <= anIntervals.Length() && !isJoined; ++i)
+    {
+      for (int aShift = -1; aShift <= 1 && !isJoined; ++aShift)
+      {
+        if (aShift != 0 && aPeriod == 0.0)
+        {
+          continue;
+        }
+        const double aA = anIntervals(i).first + aShift * aPeriod;
+        const double aB = anIntervals(i).second + aShift * aPeriod;
+        if (std::abs(aA - aHigh) < aPTol)
+        {
+          aHigh = aB;
+        }
+        else if (std::abs(aB - aLow) < aPTol)
+        {
+          aLow = aA;
+        }
+        else
+        {
+          continue;
+        }
+        anIntervals.Remove(i);
+        isJoined = true;
+      }
+    }
+    if (!isJoined)
+    {
+      return TopoDS_Edge();
+    }
+  }
+  if (aPeriod > 0.0 && aHigh - aLow >= aPeriod - aPTol)
+  {
+    return TopoDS_Edge();
+  }
+
+  BRepLib_MakeEdge aMaker(aBase, aLow, aHigh);
+  if (!aMaker.IsDone())
+  {
+    return TopoDS_Edge();
+  }
+  TopoDS_Edge  anEdge = aMaker.Edge();
+  BRep_Builder aBB;
+  aBB.UpdateEdge(anEdge, aTol);
+  BOPTools_AlgoTools2D::BuildPCurveForEdgeOnFace(anEdge, theF1, theContext);
+  BOPTools_AlgoTools2D::BuildPCurveForEdgeOnFace(anEdge, theF2, theContext);
+  return anEdge;
+}
+
 //=================================================================================================
 
 static void CheckIntersFF(const BOPDS_PDS&                                               pDS,
@@ -1304,7 +1521,7 @@ static void CheckIntersFF(const BOPDS_PDS&                                      
   }
 
   NCollection_List<TopoDS_Shape> CompList;
-  BOPTools_AlgoTools::MakeConnexityBlocks(Edges, TopAbs_VERTEX, TopAbs_EDGE, CompList);
+  makeBranches(Edges, CompList);
 
   TopoDS_Shape NearestCompound;
   if (CompList.Extent() == 1)
@@ -1619,6 +1836,27 @@ void BRepOffset_Tool::Inter3D(const TopoDS_Face&              F1,
   else if (aSurf->IsKind(STANDARD_TYPE(Geom_ElementarySurface)))
   {
     isEl2 = true;
+  }
+
+  // Between two elementary surfaces, the section near the reference edge may come
+  // in pieces of one curve, split where it meets other branches of the section. The
+  // pieces are joined into one edge on that curve, to be trimmed by its neighbours.
+  if (L1.Extent() > 1 && isEl1 && isEl2 && !TrueEdges.IsEmpty())
+  {
+    const TopoDS_Edge aJoined = joinPiecesOfCurve(L1, F1, F2, aContext);
+    if (!aJoined.IsNull())
+    {
+      OrientSection(aJoined, F1, F2, O1, O2);
+      if (Side == TopAbs_OUT)
+      {
+        O1 = TopAbs::Reverse(O1);
+        O2 = TopAbs::Reverse(O2);
+      }
+      L1.Clear();
+      L2.Clear();
+      L1.Append(aJoined.Oriented(O1));
+      L2.Append(aJoined.Oriented(O2));
+    }
   }
 
   if (L1.Extent() > 1 && (!isEl1 || !isEl2) && !theRefFace1.IsNull())
@@ -2989,24 +3227,24 @@ static bool EnlargeGeometry(occ::handle<Geom_Surface>& S,
   {
     occ::handle<Geom_Surface> Surf = occ::down_cast<Geom_OffsetSurface>(S)->BasisSurface();
     SurfaceChange                  = EnlargeGeometry(Surf,
-                                    U1,
-                                    U2,
-                                    V1,
-                                    V2,
-                                    IsV1degen,
-                                    IsV2degen,
-                                    uf1,
-                                    uf2,
-                                    vf1,
-                                    vf2,
-                                    coeff,
-                                    theGlobalEnlargeU,
-                                    theGlobalEnlargeVfirst,
-                                    theGlobalEnlargeVlast,
-                                    theLenBeforeUfirst,
-                                    theLenAfterUlast,
-                                    theLenBeforeVfirst,
-                                    theLenAfterVlast);
+                                                     U1,
+                                                     U2,
+                                                     V1,
+                                                     V2,
+                                                     IsV1degen,
+                                                     IsV2degen,
+                                                     uf1,
+                                                     uf2,
+                                                     vf1,
+                                                     vf2,
+                                                     coeff,
+                                                     theGlobalEnlargeU,
+                                                     theGlobalEnlargeVfirst,
+                                                     theGlobalEnlargeVlast,
+                                                     theLenBeforeUfirst,
+                                                     theLenAfterUlast,
+                                                     theLenBeforeVfirst,
+                                                     theLenAfterVlast);
     occ::down_cast<Geom_OffsetSurface>(S)->SetBasisSurface(Surf);
   }
   else if (S->DynamicType() == STANDARD_TYPE(Geom_SurfaceOfLinearExtrusion)
